@@ -1,5 +1,6 @@
 //! duotun: routes all traffic of the machine through a SOCKS5 proxy (xray) via a TUN device.
 
+pub mod direct;
 pub mod dns;
 pub mod nat;
 pub mod packet;
@@ -23,7 +24,7 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 
 use crate::dns::Dns;
 use crate::nat::Nat;
-use crate::process::{AppRouter, AppRules};
+use crate::process::{AppRouter, AppRules, LoopGuard};
 use crate::socks5::Socks5;
 use crate::tcp::{Endpoint, TcpStack};
 use crate::udp::{PacketSink, UdpStack};
@@ -56,6 +57,10 @@ pub struct Config {
     /// Route private/LAN/CGNAT/ULA ranges into the TUN by splitting their OS routes
     /// into halves so xray's routing rules can proxy or block them.
     pub route_private: bool,
+    /// PID of the local proxy process (e.g. xray). Any TCP, UDP or DNS flow
+    /// entering the TUN from this process (or a restarted copy of its executable)
+    /// is dropped so a broken proxy or DNS fallback can never loop into itself.
+    pub ignore_pid: Option<u32>,
 }
 
 impl Default for Config {
@@ -80,6 +85,7 @@ impl Default for Config {
             apps: None,
             direct_socks: None,
             route_private: false,
+            ignore_pid: None,
         }
     }
 }
@@ -101,6 +107,7 @@ pub struct SwitchUpdate {
     pub bypass: Vec<IpAddr>,
     pub apps: Option<AppRules>,
     pub direct_socks: Option<Socks5>,
+    pub ignore_pid: Option<u32>,
 }
 
 /// Control handle to a running TUN session (hot-swapping upstream without
@@ -223,6 +230,7 @@ pub async fn run_with_handle(
 
     let sys_cfg = Arc::new(Mutex::new(sys::SysConfig {
         tun_name: tun_name.clone(),
+        v4: cfg.v4,
         dns: cfg.v4_peer,
         ipv6: cfg.v6.map(|(a, _)| a),
         bypass,
@@ -308,7 +316,27 @@ async fn serve(
     let routes = Arc::new(Routes::new(
         socks.clone(),
         build_apps(cfg.apps.as_ref(), cfg.direct_socks.as_ref()),
+        cfg.ignore_pid.map(LoopGuard::new),
     ));
+    #[cfg(target_os = "linux")]
+    let ebpf: Option<Arc<sys::linux_ebpf::BypassFilter>> =
+        if cfg.auto_route && sys::policy_routing_active() {
+            match sys::linux_ebpf::BypassFilter::attach() {
+                Ok(filter) => {
+                    let filter = Arc::new(filter);
+                    filter.sync(cfg.apps.as_ref(), cfg.ignore_pid);
+                    Some(filter)
+                }
+                Err(e) => {
+                    debug!("Linux eBPF bypass unavailable ({e:#}); using userspace direct uplink");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    #[cfg(target_os = "linux")]
+    let ebpf_cfg = Arc::new(Mutex::new((cfg.apps.clone(), cfg.ignore_pid)));
     let (dns_tx, dns_rx) = watch::channel(socks.clone());
     let nat = Arc::new(Nat::default());
     let tcp = TcpStack {
@@ -329,15 +357,44 @@ async fn serve(
     };
     let sink = Arc::new(TunSink(dev.clone()));
     let udp = UdpStack::new(sink.clone(), routes.clone(), cancel.clone());
-    let dns = cfg
-        .dns
-        .map(|upstream| Dns::spawn(sink.clone(), dns_rx, upstream, cancel.clone()));
+    let dns = cfg.dns.map(|upstream| {
+        Dns::spawn(
+            sink.clone(),
+            dns_rx,
+            Some(routes.clone()),
+            upstream,
+            cancel.clone(),
+        )
+    });
 
     let mut tasks = tokio::task::JoinSet::new();
+    #[cfg(target_os = "linux")]
+    if let Some(filter) = ebpf.clone() {
+        let ebpf_cfg = ebpf_cfg.clone();
+        let cancel = cancel.clone();
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        let (apps, ignore_pid) = ebpf_cfg.lock().unwrap().clone();
+                        let f = filter.clone();
+                        let _ = tokio::task::spawn_blocking(move || f.sync(apps.as_ref(), ignore_pid)).await;
+                    }
+                    _ = cancel.cancelled() => return Ok(()),
+                }
+            }
+        });
+    }
     {
         let routes = routes.clone();
         let cancel = cancel.clone();
         let auto_route = cfg.auto_route;
+        #[cfg(target_os = "linux")]
+        let ebpf_switch = ebpf.clone();
+        #[cfg(target_os = "linux")]
+        let ebpf_cfg_switch = ebpf_cfg.clone();
         tasks.spawn(async move {
             loop {
                 let item = tokio::select! {
@@ -376,7 +433,17 @@ async fn serve(
                 }
                 let new_socks = Arc::new(update.socks);
                 let new_apps = build_apps(update.apps.as_ref(), update.direct_socks.as_ref());
-                routes.update(new_socks.clone(), new_apps);
+                let new_guard = update.ignore_pid.map(LoopGuard::new);
+                routes.update(new_socks.clone(), new_apps, new_guard);
+                #[cfg(target_os = "linux")]
+                {
+                    *ebpf_cfg_switch.lock().unwrap() = (update.apps.clone(), update.ignore_pid);
+                    if let Some(f) = ebpf_switch.clone() {
+                        let apps = update.apps;
+                        let ignore_pid = update.ignore_pid;
+                        let _ = tokio::task::spawn_blocking(move || f.sync(apps.as_ref(), ignore_pid)).await;
+                    }
+                }
                 let _ = dns_tx.send(new_socks.clone());
                 info!(socks = %new_socks.server, "switched TUN upstream in place");
                 let _ = reply.send(Ok(()));
@@ -454,19 +521,32 @@ async fn serve(
 fn build_apps(
     apps: Option<&AppRules>,
     direct: Option<&Socks5>,
-) -> Option<(Arc<AppRouter>, Arc<Socks5>)> {
-    match (apps, direct) {
-        (Some(rules), Some(direct)) => {
-            info!(mode = ?rules.mode, apps = ?rules.apps, "per-app routing");
-            Some((AppRouter::new(rules.clone()), Arc::new(direct.clone())))
-        }
-        _ => None,
-    }
+) -> Option<(Arc<AppRouter>, Option<Arc<Socks5>>)> {
+    let rules = apps?;
+    info!(mode = ?rules.mode, apps = ?rules.apps, "per-app routing");
+    Some((
+        AppRouter::new(rules.clone()),
+        direct.cloned().map(Arc::new),
+    ))
+}
+
+/// Outcome of routing a flow entering the TUN.
+pub enum Route {
+    Proxy(Arc<Socks5>),
+    /// Bypass the VPN proxy: dial the physical uplink directly when known,
+    /// falling back to `direct_socks` only when running without `auto_route`.
+    Direct {
+        uplink: Option<direct::Uplink>,
+        fallback: Option<Arc<Socks5>>,
+    },
+    /// Flow belongs to the local proxy process itself; drop to prevent a loop.
+    Drop,
 }
 
 struct RoutesState {
     proxy: Arc<Socks5>,
-    apps: Option<(Arc<AppRouter>, Arc<Socks5>)>,
+    apps: Option<(Arc<AppRouter>, Option<Arc<Socks5>>)>,
+    guard: Option<Arc<LoopGuard>>,
 }
 
 /// Which SOCKS a flow goes through. Swapped atomically on [`TunHandle::switch`].
@@ -475,14 +555,23 @@ pub struct Routes {
 }
 
 impl Routes {
-    fn new(proxy: Arc<Socks5>, apps: Option<(Arc<AppRouter>, Arc<Socks5>)>) -> Self {
+    fn new(
+        proxy: Arc<Socks5>,
+        apps: Option<(Arc<AppRouter>, Option<Arc<Socks5>>)>,
+        guard: Option<Arc<LoopGuard>>,
+    ) -> Self {
         Self {
-            state: RwLock::new(Arc::new(RoutesState { proxy, apps })),
+            state: RwLock::new(Arc::new(RoutesState { proxy, apps, guard })),
         }
     }
 
-    fn update(&self, proxy: Arc<Socks5>, apps: Option<(Arc<AppRouter>, Arc<Socks5>)>) {
-        *self.state.write().unwrap() = Arc::new(RoutesState { proxy, apps });
+    fn update(
+        &self,
+        proxy: Arc<Socks5>,
+        apps: Option<(Arc<AppRouter>, Option<Arc<Socks5>>)>,
+        guard: Option<Arc<LoopGuard>>,
+    ) {
+        *self.state.write().unwrap() = Arc::new(RoutesState { proxy, apps, guard });
     }
 
     /// Current default proxy SOCKS (used for DNS and non-bypass flows).
@@ -490,15 +579,65 @@ impl Routes {
         self.state.read().unwrap().proxy.clone()
     }
 
+    /// `true` if `src` belongs to the guarded local proxy process (would loop).
+    pub async fn is_loop(&self, src: SocketAddr, tcp: bool) -> bool {
+        let guard = self.state.read().unwrap().guard.clone();
+        match guard {
+            Some(g) => g.owns(src, tcp).await,
+            None => false,
+        }
+    }
+
+    /// Logs a rate-limited warning when a proxy loopback flow is dropped.
+    pub fn note_loop_drop(&self, proto: &'static str, src: SocketAddr, dst: Option<SocketAddr>) {
+        if let Some(g) = self.state.read().unwrap().guard.clone() {
+            g.note_drop(proto, src, dst);
+        }
+    }
+
+    /// Routes a new flow from app socket `src`, dropping proxy loopback flows.
+    pub async fn route(&self, src: SocketAddr, tcp: bool) -> Route {
+        let state = self.state.read().unwrap().clone();
+        if let Some((router, direct_fallback)) = &state.apps {
+            let resolved = router.lookup_pid_and_owner(src, tcp).await;
+            if let Some((pid, owner)) = resolved {
+                if state
+                    .guard
+                    .as_deref()
+                    .is_some_and(|g| g.matches(pid, owner.as_ref()))
+                {
+                    return Route::Drop;
+                }
+                if router.rules.is_direct_owner(owner.as_ref()) {
+                    let uplink = sys::current_uplink();
+                    if uplink.is_some() || direct_fallback.is_some() {
+                        return Route::Direct {
+                            uplink,
+                            fallback: direct_fallback.clone(),
+                        };
+                    }
+                }
+            }
+            return Route::Proxy(state.proxy.clone());
+        }
+        if let Some(guard) = &state.guard
+            && guard.owns(src, tcp).await
+        {
+            return Route::Drop;
+        }
+        Route::Proxy(state.proxy.clone())
+    }
+
     /// The SOCKS for a new flow from the app socket `src`.
     pub async fn pick(&self, src: SocketAddr, tcp: bool) -> Arc<Socks5> {
-        let state = self.state.read().unwrap().clone();
-        if let Some((router, direct)) = &state.apps
-            && router.is_direct(src, tcp).await
-        {
-            return direct.clone();
+        match self.route(src, tcp).await {
+            Route::Proxy(socks) => socks,
+            Route::Direct {
+                fallback: Some(socks),
+                ..
+            } => socks,
+            Route::Direct { fallback: None, .. } | Route::Drop => self.proxy(),
         }
-        state.proxy.clone()
     }
 }
 

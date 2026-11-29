@@ -62,6 +62,9 @@ struct RunArgs {
     /// Route private/LAN/CGNAT/ULA networks into the TUN by splitting their routes.
     #[arg(long)]
     route_private: bool,
+    /// PID of the local proxy process; its flows entering the TUN are dropped to prevent loops.
+    #[arg(long)]
+    ignore_pid: Option<u32>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -102,6 +105,7 @@ async fn run(a: RunArgs) -> Result<()> {
         bypass: resolve_all(&a.bypass)?,
         strict_dns: !a.no_strict_dns,
         route_private: a.route_private,
+        ignore_pid: a.ignore_pid,
         ..Default::default()
     };
     if let Some(direct) = a.direct_socks {

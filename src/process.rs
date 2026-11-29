@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,17 +156,30 @@ impl Finder {
         self.lookup_owner(tcp, local).map(|o| o.exe)
     }
 
+    /// PID of the process owning the local socket `local`. Blocking.
+    pub fn lookup_pid(&self, tcp: bool, local: SocketAddr) -> Option<u32> {
+        let asked = Instant::now();
+        let mut t = if tcp {
+            self.tcp.lock().unwrap()
+        } else {
+            self.udp.lock().unwrap()
+        };
+        t.owner(local, asked, || imp::scan(tcp))
+    }
+
     /// Like [`Self::lookup`], with the process's `argv[0]` (Linux).
     pub fn lookup_owner(&self, tcp: bool, local: SocketAddr) -> Option<Owner> {
-        let asked = Instant::now();
-        let pid = {
-            let mut t = if tcp {
-                self.tcp.lock().unwrap()
-            } else {
-                self.udp.lock().unwrap()
-            };
-            t.owner(local, asked, || imp::scan(tcp))
-        }?;
+        self.lookup_pid_and_owner(tcp, local).and_then(|(_, o)| o)
+    }
+
+    /// Returns `(pid, owner)` for the local socket `local`. Blocking.
+    pub fn lookup_pid_and_owner(&self, tcp: bool, local: SocketAddr) -> Option<(u32, Option<Owner>)> {
+        let pid = self.lookup_pid(tcp, local)?;
+        let owner = self.owner_for_pid(pid, tcp, local);
+        Some((pid, owner))
+    }
+
+    fn owner_for_pid(&self, pid: u32, tcp: bool, local: SocketAddr) -> Option<Owner> {
         let mut paths = self.paths.lock().unwrap();
         if let Some((p, at)) = paths.get(&pid)
             && at.elapsed() < Duration::from_secs(60)
@@ -217,6 +230,14 @@ pub fn exe_path(pid: u32) -> Option<PathBuf> {
     imp::exe_path(pid)
 }
 
+/// Executable and `argv[0]` of a process.
+pub fn owner_of_pid(pid: u32) -> Option<Owner> {
+    imp::exe_path(pid).map(|exe| Owner {
+        argv0: imp::argv0(pid, &exe),
+        exe,
+    })
+}
+
 /// Decides per flow; shared by the TCP and UDP stacks.
 pub struct AppRouter {
     pub rules: AppRules,
@@ -234,14 +255,158 @@ impl AppRouter {
 
     /// `true` if the flow from the app socket `src` should go direct.
     pub async fn is_direct(self: &Arc<Self>, src: SocketAddr, tcp: bool) -> bool {
-        let this = self.clone();
-        let owner = tokio::task::spawn_blocking(move || this.finder.lookup_owner(tcp, src))
+        let owner = self
+            .lookup_pid_and_owner(src, tcp)
             .await
-            .ok()
-            .flatten();
+            .and_then(|(_, o)| o);
         let direct = self.rules.is_direct_owner(owner.as_ref());
         debug!(%src, tcp, owner = ?owner, direct, "per-app flow decision");
         direct
+    }
+
+    /// Resolves `(pid, owner)` for `src` off the async runtime.
+    pub async fn lookup_pid_and_owner(
+        self: &Arc<Self>,
+        src: SocketAddr,
+        tcp: bool,
+    ) -> Option<(u32, Option<Owner>)> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.finder.lookup_pid_and_owner(tcp, src))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+/// Detects flows originating from the local proxy process (e.g. xray) so the
+/// TUN can drop them before they loop back into the proxy.
+pub struct LoopGuard {
+    pid: Mutex<u32>,
+    exe: Option<PathBuf>,
+    tcp: Mutex<Table>,
+    udp: Mutex<Table>,
+    last_rediscover: Mutex<Option<Instant>>,
+    warn_state: Mutex<(Option<Instant>, u64)>,
+}
+
+impl LoopGuard {
+    pub fn new(pid: u32) -> Arc<Self> {
+        let exe = imp::exe_path(pid);
+        info!(pid, exe = ?exe, "proxy loop guard active");
+        Arc::new(Self {
+            pid: Mutex::new(pid),
+            exe,
+            tcp: Mutex::new(Table::default()),
+            udp: Mutex::new(Table::default()),
+            last_rediscover: Mutex::new(None),
+            warn_state: Mutex::new((None, 0)),
+        })
+    }
+
+    /// Checks whether an already-resolved `(pid, owner)` belongs to the proxy.
+    pub fn matches(&self, pid: u32, owner: Option<&Owner>) -> bool {
+        let cur = *self.pid.lock().unwrap();
+        if pid == cur {
+            return true;
+        }
+        if let Some(want) = &self.exe
+            && owner.is_some_and(|o| o.exe == *want)
+        {
+            *self.pid.lock().unwrap() = pid;
+            return true;
+        }
+        false
+    }
+
+    /// Blocking check used when per-app routing is inactive (or for DNS): only
+    /// inspects the single guarded PID on Linux/macOS to avoid scanning every process.
+    pub fn owns_sync(&self, tcp: bool, local: SocketAddr) -> bool {
+        let asked = Instant::now();
+        let cur_pid = *self.pid.lock().unwrap();
+        let mut exited = false;
+        let found = {
+            let mut t = if tcp {
+                self.tcp.lock().unwrap()
+            } else {
+                self.udp.lock().unwrap()
+            };
+            t.owner(local, asked, || match imp::scan_pid(cur_pid, tcp) {
+                Some(map) => map,
+                None => {
+                    exited = true;
+                    HashMap::new()
+                }
+            })
+        };
+        if found.is_some() {
+            return true;
+        }
+        // If the proxy was restarted in place (new PID, same executable), re-acquire it.
+        if exited
+            && let Some(want) = &self.exe
+        {
+            let should_scan = {
+                let mut last = self.last_rediscover.lock().unwrap();
+                let due = last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                if due {
+                    *last = Some(Instant::now());
+                }
+                due
+            };
+            if should_scan {
+                let all = imp::scan(tcp);
+                let probe = Table {
+                    sockets: all,
+                    scanned: Some(Instant::now()),
+                };
+                if let Some(pid) = probe.lookup(local)
+                    && imp::exe_path(pid).as_ref() == Some(want)
+                {
+                    *self.pid.lock().unwrap() = pid;
+                    // Refresh the table next time for the new PID.
+                    let mut t = if tcp {
+                        self.tcp.lock().unwrap()
+                    } else {
+                        self.udp.lock().unwrap()
+                    };
+                    t.scanned = None;
+                    info!(old = cur_pid, new = pid, exe = %want.display(), "proxy loop guard followed restarted process");
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub async fn owns(self: &Arc<Self>, src: SocketAddr, tcp: bool) -> bool {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.owns_sync(tcp, src))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Logs a rate-limited warning when a loopback flow from the proxy is dropped.
+    pub fn note_drop(&self, proto: &'static str, src: SocketAddr, dst: Option<SocketAddr>) {
+        debug!(proto, %src, ?dst, "dropped loopback flow from proxy process");
+        let mut st = self.warn_state.lock().unwrap();
+        st.1 += 1;
+        let should_warn = st
+            .0
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(5));
+        if should_warn {
+            let count = st.1;
+            st.0 = Some(Instant::now());
+            st.1 = 0;
+            let pid = *self.pid.lock().unwrap();
+            warn!(
+                proto,
+                pid,
+                %src,
+                ?dst,
+                dropped = count,
+                "blocked proxy loopback flow through TUN"
+            );
+        }
     }
 }
 
@@ -288,6 +453,64 @@ mod imp {
         i32::from_ne_bytes(b[off..off + 4].try_into().unwrap())
     }
 
+    fn scan_one_pid(
+        pid: i32,
+        want_proto: i32,
+        fds: &mut Vec<[u32; 2]>,
+        info: &mut [u8],
+        out: &mut HashMap<SocketAddr, u32>,
+    ) -> bool {
+        // SAFETY: plain libproc calls on buffers we own, sized as passed.
+        unsafe {
+            let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0);
+            if size <= 0 {
+                return false;
+            }
+            fds.resize(size as usize / 8 + 16, [0, 0]);
+            let size = proc_pidinfo(
+                pid,
+                PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                (fds.len() * 8) as i32,
+            );
+            for &[fd, kind] in &fds[..size.max(0) as usize / 8] {
+                if kind != PROX_FDTYPE_SOCKET {
+                    continue;
+                }
+                let r = proc_pidfdinfo(
+                    pid,
+                    fd as i32,
+                    PROC_PIDFDSOCKETINFO,
+                    info.as_mut_ptr().cast(),
+                    SOCKET_FDINFO_SIZE as i32,
+                );
+                if r < SOCKET_FDINFO_SIZE as i32 {
+                    continue;
+                }
+                let family = i32_at(info, OFF_FAMILY);
+                let kind = i32_at(info, OFF_KIND);
+                if !(family == libc::AF_INET || family == libc::AF_INET6)
+                    || !(kind == SOCKINFO_IN || kind == SOCKINFO_TCP)
+                    || i32_at(info, OFF_PROTOCOL) != want_proto
+                {
+                    continue;
+                }
+                // insi_lport holds the port in network byte order.
+                let port = u16::from_be(i32_at(info, OFF_LPORT) as u16);
+                if port != 0 {
+                    let ip: IpAddr = if family == libc::AF_INET {
+                        Ipv4Addr::UNSPECIFIED.into()
+                    } else {
+                        Ipv6Addr::UNSPECIFIED.into()
+                    };
+                    out.insert(SocketAddr::new(ip, port), pid as u32);
+                }
+            }
+        }
+        true
+    }
+
     pub fn scan(tcp: bool) -> HashMap<SocketAddr, u32> {
         let mut out = HashMap::new();
         let want_proto = if tcp {
@@ -307,54 +530,22 @@ mod imp {
             let mut fds: Vec<[u32; 2]> = vec![];
             let mut info = vec![0u8; SOCKET_FDINFO_SIZE];
             for pid in pids {
-                let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0);
-                if size <= 0 {
-                    continue;
-                }
-                fds.resize(size as usize / 8 + 16, [0, 0]);
-                let size = proc_pidinfo(
-                    pid,
-                    PROC_PIDLISTFDS,
-                    0,
-                    fds.as_mut_ptr().cast(),
-                    (fds.len() * 8) as i32,
-                );
-                for &[fd, kind] in &fds[..size.max(0) as usize / 8] {
-                    if kind != PROX_FDTYPE_SOCKET {
-                        continue;
-                    }
-                    let r = proc_pidfdinfo(
-                        pid,
-                        fd as i32,
-                        PROC_PIDFDSOCKETINFO,
-                        info.as_mut_ptr().cast(),
-                        SOCKET_FDINFO_SIZE as i32,
-                    );
-                    if r < SOCKET_FDINFO_SIZE as i32 {
-                        continue;
-                    }
-                    let family = i32_at(&info, OFF_FAMILY);
-                    let kind = i32_at(&info, OFF_KIND);
-                    if !(family == libc::AF_INET || family == libc::AF_INET6)
-                        || !(kind == SOCKINFO_IN || kind == SOCKINFO_TCP)
-                        || i32_at(&info, OFF_PROTOCOL) != want_proto
-                    {
-                        continue;
-                    }
-                    // insi_lport holds the port in network byte order.
-                    let port = u16::from_be(i32_at(&info, OFF_LPORT) as u16);
-                    if port != 0 {
-                        let ip: IpAddr = if family == libc::AF_INET {
-                            Ipv4Addr::UNSPECIFIED.into()
-                        } else {
-                            Ipv6Addr::UNSPECIFIED.into()
-                        };
-                        out.insert(SocketAddr::new(ip, port), pid as u32);
-                    }
-                }
+                scan_one_pid(pid, want_proto, &mut fds, &mut info, &mut out);
             }
         }
         out
+    }
+
+    pub fn scan_pid(pid: u32, tcp: bool) -> Option<HashMap<SocketAddr, u32>> {
+        let want_proto = if tcp {
+            libc::IPPROTO_TCP
+        } else {
+            libc::IPPROTO_UDP
+        };
+        let mut out = HashMap::new();
+        let mut fds: Vec<[u32; 2]> = vec![];
+        let mut info = vec![0u8; SOCKET_FDINFO_SIZE];
+        scan_one_pid(pid as i32, want_proto, &mut fds, &mut info, &mut out).then_some(out)
     }
 
     pub fn argv0(_pid: u32, _exe: &std::path::Path) -> Option<PathBuf> {
@@ -402,7 +593,7 @@ mod imp {
         Some(SocketAddr::new(ip, port))
     }
 
-    pub fn scan(tcp: bool) -> HashMap<SocketAddr, u32> {
+    fn proc_net_inodes(tcp: bool) -> HashMap<u64, SocketAddr> {
         let proto = if tcp { "tcp" } else { "udp" };
         let mut inodes: HashMap<u64, SocketAddr> = HashMap::new();
         for file in [format!("/proc/net/{proto}"), format!("/proc/net/{proto}6")] {
@@ -429,6 +620,11 @@ mod imp {
                 }
             }
         }
+        inodes
+    }
+
+    pub fn scan(tcp: bool) -> HashMap<SocketAddr, u32> {
+        let inodes = proc_net_inodes(tcp);
         let mut out = HashMap::new();
         let Ok(procs) = std::fs::read_dir("/proc") else {
             return out;
@@ -455,6 +651,37 @@ mod imp {
             }
         }
         out
+    }
+
+    /// Scans sockets owned by a single PID without iterating over every process in `/proc`.
+    /// Returns `None` if `/proc/{pid}/fd` is gone (the process exited).
+    pub fn scan_pid(pid: u32, tcp: bool) -> Option<HashMap<SocketAddr, u32>> {
+        let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+        let mut pid_inodes = std::collections::HashSet::new();
+        for fd in fds.flatten() {
+            let Ok(link) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let link = link.to_string_lossy();
+            if let Some(inode) = link
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+                && let Ok(inode) = inode.parse::<u64>()
+            {
+                pid_inodes.insert(inode);
+            }
+        }
+        let mut out = HashMap::new();
+        if pid_inodes.is_empty() {
+            return Some(out);
+        }
+        let inodes = proc_net_inodes(tcp);
+        for inode in pid_inodes {
+            if let Some(&addr) = inodes.get(&inode) {
+                out.insert(addr, pid);
+            }
+        }
+        Some(out)
     }
 
     pub fn exe_path(pid: u32) -> Option<PathBuf> {
@@ -644,6 +871,30 @@ mod imp {
             super::read_rows(&table(tcp, family), layout, &mut out);
         }
         out
+    }
+
+    pub fn scan_pid(pid: u32, tcp: bool) -> Option<HashMap<SocketAddr, u32>> {
+        let mut out: HashMap<SocketAddr, u32> = scan(tcp)
+            .into_iter()
+            .filter(|(_, p)| *p == pid)
+            .collect();
+        if !out.is_empty() {
+            return Some(out);
+        }
+        // SAFETY: handle checked and closed immediately.
+        let alive = unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                false
+            } else {
+                CloseHandle(h);
+                true
+            }
+        };
+        alive.then_some({
+            out.shrink_to_fit();
+            out
+        })
     }
 
     pub fn argv0(_pid: u32, _exe: &std::path::Path) -> Option<PathBuf> {
@@ -869,5 +1120,20 @@ mod tests {
             .lookup(false, udp.local_addr().unwrap())
             .expect("udp owner");
         assert_eq!(exe.canonicalize().unwrap(), me);
+    }
+
+    #[test]
+    fn loop_guard_detects_own_tcp_and_udp_sockets() {
+        let guard = LoopGuard::new(std::process::id());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let tcp_local = client.local_addr().unwrap();
+        assert!(guard.owns_sync(true, tcp_local));
+        assert!(!guard.owns_sync(true, "127.0.0.1:1".parse().unwrap()));
+
+        let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let udp_local = udp.local_addr().unwrap();
+        assert!(guard.owns_sync(false, udp_local));
+        assert!(!guard.owns_sync(false, "127.0.0.1:1".parse().unwrap()));
     }
 }

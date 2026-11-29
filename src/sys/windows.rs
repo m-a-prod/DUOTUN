@@ -3,15 +3,23 @@
 //! (Windows otherwise queries every adapter's DNS server in parallel).
 
 use std::net::IpAddr;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use tracing::{debug, info, warn};
 
 use super::{SysConfig, UndoLog, run};
+use crate::direct::{Uplink, UplinkIf};
 
 const FW_RULE: &str = "DUORAY DNS guard";
 const FW_INBOUND: &str = "DUORAY TUN";
 const FW_IPV6: &str = "DUORAY IPv6 guard";
+
+static UPLINK: Mutex<Option<Uplink>> = Mutex::new(None);
+
+pub fn current_uplink() -> Option<Uplink> {
+    UPLINK.lock().unwrap().clone()
+}
 
 /// Before any address goes on the new adapter: no duplicate address
 /// detection (its addresses are usable at once; WireGuard does the same) and
@@ -260,6 +268,16 @@ pub fn apply(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
     if cfg.strict_dns {
         block_dns_outside_tun(&peer, log)?;
     }
+    *UPLINK.lock().unwrap() = Some(Uplink {
+        v4: Some(UplinkIf {
+            name: v4.alias,
+            index: v4.if_index,
+        }),
+        v6: v6.map(|r| UplinkIf {
+            name: r.alias,
+            index: r.if_index,
+        }),
+    });
     Ok(())
 }
 

@@ -1,12 +1,28 @@
 use std::net::IpAddr;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use tracing::{debug, info, warn};
 
 use super::{SysConfig, UndoLog, run, run_full};
+use crate::direct::{Uplink, UplinkIf};
 
 const PF_ANCHOR: &str = "com.apple/250.Duotun";
 const PF_RULES: &str = "/var/run/duotun.pf.conf";
+
+static UPLINK: Mutex<Option<Uplink>> = Mutex::new(None);
+
+pub fn current_uplink() -> Option<Uplink> {
+    UPLINK.lock().unwrap().clone()
+}
+
+fn if_index(name: &str) -> u32 {
+    let Ok(c) = std::ffi::CString::new(name) else {
+        return 0;
+    };
+    // SAFETY: NUL-terminated C string passed to POSIX if_nametoindex.
+    unsafe { libc::if_nametoindex(c.as_ptr()) }
+}
 
 struct DefaultRoute {
     gateway: Option<String>,
@@ -84,6 +100,16 @@ pub fn apply(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
     if cfg.strict_dns {
         block_dns_outside_tun(tun, log)?;
     }
+    *UPLINK.lock().unwrap() = Some(Uplink {
+        v4: Some(UplinkIf {
+            index: if_index(&v4.iface),
+            name: v4.iface,
+        }),
+        v6: v6.map(|r| UplinkIf {
+            index: if_index(&r.iface),
+            name: r.iface,
+        }),
+    });
     Ok(())
 }
 

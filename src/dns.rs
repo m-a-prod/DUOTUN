@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
+use crate::Routes;
 use crate::packet;
 use crate::socks5::{self, Socks5};
 use crate::udp::PacketSink;
@@ -44,13 +45,14 @@ impl Dns {
     pub fn spawn<S: PacketSink>(
         sink: Arc<S>,
         socks: watch::Receiver<Arc<Socks5>>,
+        routes: Option<Arc<Routes>>,
         upstream: SocketAddr,
         cancel: CancellationToken,
     ) -> Self {
         let (tx, rx) = mpsc::channel(QUEUE);
         tokio::spawn(async move {
             tokio::select! {
-                _ = worker(rx, sink, socks, upstream) => {}
+                _ = worker(rx, sink, socks, routes, upstream) => {}
                 _ = cancel.cancelled() => {}
             }
         });
@@ -77,6 +79,7 @@ async fn worker<S: PacketSink>(
     mut rx: mpsc::Receiver<Query>,
     sink: Arc<S>,
     mut socks: watch::Receiver<Arc<Socks5>>,
+    routes: Option<Arc<Routes>>,
     upstream: SocketAddr,
 ) {
     let mut pending: HashMap<u16, Pending> = HashMap::new();
@@ -135,6 +138,13 @@ async fn worker<S: PacketSink>(
                 },
             };
             let Some(mut q) = q else { continue };
+
+            if let Some(routes) = &routes
+                && routes.is_loop(q.app, false).await
+            {
+                routes.note_loop_drop("dns", q.app, Some(q.dst));
+                continue;
+            }
 
             if pending.len() >= MAX_PENDING {
                 trace!("dns: too many queries in flight, dropping");
@@ -222,6 +232,7 @@ mod tests {
         let dns = Dns::spawn(
             sink.clone(),
             socks_rx,
+            None,
             "1.1.1.1:53".parse().unwrap(),
             CancellationToken::new(),
         );

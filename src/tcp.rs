@@ -9,10 +9,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-use crate::Routes;
+use crate::direct::{self, Uplink};
 use crate::nat::Nat;
 use crate::packet::{self, Parsed};
 use crate::socks5::Socks5;
+use crate::{Route, Routes};
 
 /// Local listener for one address family.
 #[derive(Debug, Clone, Copy)]
@@ -129,14 +130,38 @@ pub async fn serve(
         let routes = routes.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            // DNS always goes through the proxy, whichever app asks.
-            let socks = if is_dns {
-                routes.proxy()
+            // DNS always goes through the proxy, whichever app asks — except
+            // the proxy process itself, which would loop into the TUN.
+            let route = if is_dns {
+                if routes.is_loop(flow.src, true).await {
+                    routes.note_loop_drop("tcp-dns", flow.src, Some(target));
+                    nat.release(port);
+                    return;
+                }
+                Route::Proxy(routes.proxy())
             } else {
-                routes.pick(flow.src, true).await
+                routes.route(flow.src, true).await
+            };
+            let run = async {
+                match route {
+                    Route::Proxy(socks) => relay_socks(stream, target, &socks).await,
+                    Route::Direct {
+                        uplink: Some(uplink),
+                        ..
+                    } => relay_direct(stream, target, &uplink).await,
+                    Route::Direct {
+                        fallback: Some(socks),
+                        ..
+                    } => relay_socks(stream, target, &socks).await,
+                    Route::Direct { .. } => Ok(()),
+                    Route::Drop => {
+                        routes.note_loop_drop("tcp", flow.src, Some(target));
+                        Ok(())
+                    }
+                }
             };
             tokio::select! {
-                r = relay(stream, target, &socks) => {
+                r = run => {
                     if let Err(e) = r {
                         debug!(src = %flow.src, dst = %target, "tcp relay ended: {e}");
                     }
@@ -185,13 +210,30 @@ async fn relisten(addr: SocketAddr) -> std::io::Result<TcpListener> {
     Err(last.unwrap())
 }
 
-async fn relay(mut local: TcpStream, target: SocketAddr, socks: &Socks5) -> std::io::Result<()> {
+async fn relay_socks(
+    mut local: TcpStream,
+    target: SocketAddr,
+    socks: &Socks5,
+) -> std::io::Result<()> {
     // macOS returns EINVAL here if the app already reset the connection; not worth failing over.
     let _ = local.set_nodelay(true);
     let mut remote = socks.connect(target).await?;
-    trace!(%target, "tcp relay open");
+    trace!(%target, "tcp relay open (socks)");
     let (up, down) = tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
     trace!(%target, up, down, "tcp relay closed");
+    Ok(())
+}
+
+async fn relay_direct(
+    mut local: TcpStream,
+    target: SocketAddr,
+    uplink: &Uplink,
+) -> std::io::Result<()> {
+    let _ = local.set_nodelay(true);
+    let mut remote = direct::connect_tcp(target, uplink).await?;
+    trace!(%target, "tcp relay open (direct uplink)");
+    let (up, down) = tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
+    trace!(%target, up, down, "tcp relay closed (direct)");
     Ok(())
 }
 

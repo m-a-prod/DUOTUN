@@ -18,11 +18,20 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
-use super::{RunError, SysConfig, Undo, UndoLog, run};
+use super::{BYPASS_MARK, RunError, SysConfig, Undo, UndoLog, run};
+use crate::direct::{Uplink, UplinkIf};
+
+const ROUTING_TABLE: &str = "53479";
+const PREF_MARK: &str = "5190";
+const PREF_TUN_SUBNET: &str = "5195";
+const PREF_LINK_LOCAL: &str = "5196";
+const PREF_MAIN_SUPPRESS: &str = "5200";
+const PREF_TUN_TABLE: &str = "5210";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DefaultRoute {
@@ -32,8 +41,37 @@ struct DefaultRoute {
 
 /// The uplink the bypass routes currently point at (for [`refresh`]).
 static UPLINK: Mutex<Option<(DefaultRoute, Option<DefaultRoute>)>> = Mutex::new(None);
-/// Private half-routes already installed during this session (for [`refresh`]).
+/// Private half-routes already installed during this session (fallback mode only).
 static PRIVATE_ROUTES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Whether policy routing (`ip rule fwmark ... lookup main`) is active.
+static POLICY_ROUTING: AtomicBool = AtomicBool::new(false);
+
+pub fn policy_routing_active() -> bool {
+    POLICY_ROUTING.load(Ordering::Relaxed)
+}
+
+fn if_index(dev: &str) -> u32 {
+    let Ok(c) = std::ffi::CString::new(dev) else {
+        return 0;
+    };
+    // SAFETY: NUL-terminated C string passed to POSIX if_nametoindex.
+    unsafe { libc::if_nametoindex(c.as_ptr()) }
+}
+
+pub fn current_uplink() -> Option<Uplink> {
+    let g = UPLINK.lock().unwrap();
+    let (v4, v6) = g.as_ref()?;
+    Some(Uplink {
+        v4: Some(UplinkIf {
+            index: if_index(&v4.dev),
+            name: v4.dev.clone(),
+        }),
+        v6: v6.as_ref().map(|r| UplinkIf {
+            index: if_index(&r.dev),
+            name: r.dev.clone(),
+        }),
+    })
+}
 
 pub fn apply(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
     let tun = cfg.tun_name.as_str();
@@ -48,20 +86,22 @@ pub fn apply(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
     loose_rp_filter(&v4.dev, log)?;
     route_bypass(cfg, &v4, v6.as_ref(), log)?;
 
-    for net in ["0.0.0.0/1", "128.0.0.0/1"] {
-        log.push_cmd(&["ip", "-4", "route", "del", net, "dev", tun])?;
-        run(&["ip", "-4", "route", "replace", net, "dev", tun])?;
-    }
-    if cfg.ipv6.is_some() {
-        for net in ["::/1", "8000::/1"] {
-            log.push_cmd(&["ip", "-6", "route", "del", net, "dev", tun])?;
-            run(&["ip", "-6", "route", "replace", net, "dev", tun])?;
-        }
-    }
-
     *PRIVATE_ROUTES.lock().unwrap() = Some(HashSet::new());
-    if cfg.route_private {
-        route_private_nets(cfg, log)?;
+    match apply_policy_routing(cfg, log) {
+        Ok(()) => {
+            POLICY_ROUTING.store(true, Ordering::Relaxed);
+            info!(
+                table = ROUTING_TABLE,
+                mark = format_args!("{BYPASS_MARK:#x}"),
+                "policy routing active for {tun}"
+            );
+        }
+        Err(e) => {
+            POLICY_ROUTING.store(false, Ordering::Relaxed);
+            warn!("policy routing unavailable ({e:#}); falling back to /1 split routes");
+            cleanup_policy_routing(cfg.ipv6.is_some());
+            apply_split_routes(cfg, log)?;
+        }
     }
 
     allow_tun_input(tun, log)?;
@@ -76,10 +116,197 @@ pub fn apply(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
     Ok(())
 }
 
+fn apply_policy_routing(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
+    let tun = cfg.tun_name.as_str();
+    let mark = format!("{BYPASS_MARK:#x}");
+    let tun_v4 = super::Cidr::new(IpAddr::V4(cfg.v4), 30)
+        .context("invalid TUN IPv4")?
+        .format();
+
+    install_family_policy(
+        "-4",
+        tun,
+        &mark,
+        &tun_v4,
+        None,
+        cfg.route_private,
+        "31",
+        log,
+    )?;
+    if let Some(v6) = cfg.ipv6 {
+        let tun_v6 = super::Cidr::new(IpAddr::V6(v6), 126)
+            .context("invalid TUN IPv6")?
+            .format();
+        install_family_policy(
+            "-6",
+            tun,
+            &mark,
+            &tun_v6,
+            Some("fe80::/10"),
+            cfg.route_private,
+            "127",
+            log,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_family_policy(
+    family: &str,
+    tun: &str,
+    mark: &str,
+    tun_subnet: &str,
+    link_local: Option<&str>,
+    route_private: bool,
+    host_suppress: &str,
+    log: &mut UndoLog,
+) -> Result<()> {
+    // Clear any leftovers of an unclean shutdown before adding rules.
+    for pref in [
+        PREF_MARK,
+        PREF_TUN_SUBNET,
+        PREF_LINK_LOCAL,
+        PREF_MAIN_SUPPRESS,
+        PREF_TUN_TABLE,
+    ] {
+        let _ = run(&["ip", family, "rule", "del", "pref", pref]);
+    }
+    log.push_cmd(&["ip", family, "route", "flush", "table", ROUTING_TABLE])?;
+    run(&[
+        "ip",
+        family,
+        "route",
+        "replace",
+        "default",
+        "dev",
+        tun,
+        "table",
+        ROUTING_TABLE,
+    ])?;
+
+    // Bypassed/marked sockets (eBPF bypass apps, xray, duotun direct sockets)
+    // go straight to `main` and exit via the physical uplink with 0 TUN hops.
+    log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_MARK])?;
+    run(&[
+        "ip", family, "rule", "add", "pref", PREF_MARK, "fwmark", mark, "lookup", "main",
+    ])?;
+
+    if route_private {
+        // Keep the TUN subnet and link-local reachable, plus `/32` (`/128`) proxy
+        // bypass routes in `main`; everything else (including private LAN/CGNAT)
+        // falls into `ROUTING_TABLE` (the TUN).
+        log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_TUN_SUBNET])?;
+        run(&[
+            "ip",
+            family,
+            "rule",
+            "add",
+            "pref",
+            PREF_TUN_SUBNET,
+            "to",
+            tun_subnet,
+            "lookup",
+            "main",
+        ])?;
+        if let Some(ll) = link_local {
+            log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_LINK_LOCAL])?;
+            run(&[
+                "ip",
+                family,
+                "rule",
+                "add",
+                "pref",
+                PREF_LINK_LOCAL,
+                "to",
+                ll,
+                "lookup",
+                "main",
+            ])?;
+        }
+        log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_MAIN_SUPPRESS])?;
+        run(&[
+            "ip",
+            family,
+            "rule",
+            "add",
+            "pref",
+            PREF_MAIN_SUPPRESS,
+            "lookup",
+            "main",
+            "suppress_prefixlength",
+            host_suppress,
+        ])?;
+    } else {
+        // Non-default routes in `main` (LAN, TUN subnet, `/32` proxy bypass) win;
+        // default traffic falls through to `ROUTING_TABLE` (the TUN).
+        log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_MAIN_SUPPRESS])?;
+        run(&[
+            "ip",
+            family,
+            "rule",
+            "add",
+            "pref",
+            PREF_MAIN_SUPPRESS,
+            "lookup",
+            "main",
+            "suppress_prefixlength",
+            "0",
+        ])?;
+    }
+
+    log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_TUN_TABLE])?;
+    run(&[
+        "ip",
+        family,
+        "rule",
+        "add",
+        "pref",
+        PREF_TUN_TABLE,
+        "lookup",
+        ROUTING_TABLE,
+    ])?;
+    Ok(())
+}
+
+fn cleanup_policy_routing(has_v6: bool) {
+    let families: &[&str] = if has_v6 { &["-4", "-6"] } else { &["-4"] };
+    for family in families {
+        for pref in [
+            PREF_MARK,
+            PREF_TUN_SUBNET,
+            PREF_LINK_LOCAL,
+            PREF_MAIN_SUPPRESS,
+            PREF_TUN_TABLE,
+        ] {
+            let _ = run(&["ip", family, "rule", "del", "pref", pref]);
+        }
+        let _ = run(&["ip", family, "route", "flush", "table", ROUTING_TABLE]);
+    }
+}
+
+fn apply_split_routes(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
+    let tun = cfg.tun_name.as_str();
+    for net in ["0.0.0.0/1", "128.0.0.0/1"] {
+        log.push_cmd(&["ip", "-4", "route", "del", net, "dev", tun])?;
+        run(&["ip", "-4", "route", "replace", net, "dev", tun])?;
+    }
+    if cfg.ipv6.is_some() {
+        for net in ["::/1", "8000::/1"] {
+            log.push_cmd(&["ip", "-6", "route", "del", net, "dev", tun])?;
+            run(&["ip", "-6", "route", "replace", net, "dev", tun])?;
+        }
+    }
+    if cfg.route_private {
+        route_private_nets(cfg, log)?;
+    }
+    Ok(())
+}
+
 /// Follows uplink changes (DHCP renewal with a new gateway, cable ↔ Wi-Fi):
 /// bypass routes are re-pointed and the new uplink gets loose rp_filter.
 pub fn refresh(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
-    if cfg.route_private {
+    if cfg.route_private && !policy_routing_active() {
         route_private_nets(cfg, log)?;
     }
     let tun = cfg.tun_name.as_str();

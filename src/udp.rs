@@ -12,9 +12,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-use crate::Routes;
+use crate::direct::{self, Uplink};
 use crate::packet;
-use crate::socks5;
+use crate::socks5::{self, Socks5};
+use crate::{Route, Routes};
 
 const QUEUE: usize = 256;
 const IDLE: Duration = Duration::from_secs(60);
@@ -91,7 +92,84 @@ impl<S: PacketSink> UdpStack<S> {
         app: SocketAddr,
         mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     ) -> std::io::Result<()> {
-        let socks = self.routes.pick(app, false).await;
+        match self.routes.route(app, false).await {
+            Route::Proxy(socks) => self.run_socks_session(app, rx, &socks).await,
+            Route::Direct {
+                uplink: Some(uplink),
+                ..
+            } => self.run_direct_session(app, rx, &uplink).await,
+            Route::Direct {
+                fallback: Some(socks),
+                ..
+            } => self.run_socks_session(app, rx, &socks).await,
+            Route::Direct { .. } => Ok(()),
+            Route::Drop => {
+                self.routes.note_loop_drop("udp", app, None);
+                // Keep draining this socket until idle so bursts of looping
+                // datagrams do not respawn sessions and rescan sockets.
+                loop {
+                    tokio::select! {
+                        msg = rx.recv() => {
+                            if msg.is_none() {
+                                return Ok(());
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_direct_session(
+        &self,
+        app: SocketAddr,
+        mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        uplink: &Uplink,
+    ) -> std::io::Result<()> {
+        let socket = direct::bind_udp(app.is_ipv4(), uplink)?;
+        trace!(%app, "udp direct uplink session open");
+        let mut buf = vec![0u8; 65536];
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    let Some((target, data)) = msg else { return Ok(()) };
+                    if target.is_ipv4() != app.is_ipv4() {
+                        continue;
+                    }
+                    // A per-destination send error (e.g. unreachable relay or MTU)
+                    // must not tear down the whole game socket.
+                    if let Err(e) = socket.send_to(&data, target).await {
+                        debug!(%app, %target, "direct udp send failed: {e}");
+                    }
+                }
+                r = socket.recv_from(&mut buf) => {
+                    let (n, mut from) = match r {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            debug!(%app, "direct udp recv failed: {e}");
+                            continue;
+                        }
+                    };
+                    from.set_ip(from.ip().to_canonical());
+                    if from.is_ipv4() != app.is_ipv4() {
+                        continue;
+                    }
+                    if let Some(pkt) = packet::build_udp(from, app, &buf[..n]) {
+                        self.sink.send(pkt).await;
+                    }
+                }
+                _ = tokio::time::sleep(IDLE) => return Ok(()),
+            }
+        }
+    }
+
+    async fn run_socks_session(
+        &self,
+        app: SocketAddr,
+        mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        socks: &Socks5,
+    ) -> std::io::Result<()> {
         let socks5::UdpAssociation { mut ctrl, socket } = socks.udp_associate().await?;
         trace!(%app, "udp association open");
 

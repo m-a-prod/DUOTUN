@@ -13,10 +13,16 @@ use tracing::{debug, info, warn};
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub mod linux_ebpf;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
 mod windows;
+
+/// Firewall mark (and Linux policy-routing table ID) used for direct/bypassed
+/// sockets so they skip the TUN via `ip rule fwmark 0xd0e7 lookup main`.
+pub const BYPASS_MARK: u32 = 0xd0e7;
 
 #[cfg(target_os = "linux")]
 use linux as imp;
@@ -30,6 +36,8 @@ pub use windows::{add_address, prepare_interface};
 #[derive(Debug, Clone)]
 pub struct SysConfig {
     pub tun_name: String,
+    /// TUN interface IPv4 address (its `/30` subnet stays in the main routing table).
+    pub v4: Ipv4Addr,
     /// DNS server address the system resolver is pointed at; lives inside the TUN.
     pub dns: Ipv4Addr,
     pub ipv6: Option<Ipv6Addr>,
@@ -38,8 +46,21 @@ pub struct SysConfig {
     /// Firewall off port 53 everywhere except the TUN and loopback, so even apps
     /// that query a DNS server directly (e.g. the LAN router) cannot leak.
     pub strict_dns: bool,
-    /// Split non-TUN private/LAN/CGNAT/ULA routes into halves over the TUN.
+    /// Route private/LAN/CGNAT/ULA traffic into the TUN.
     pub route_private: bool,
+}
+
+/// Physical uplink interfaces discovered by [`apply`] (and updated by [`refresh`]).
+pub fn current_uplink() -> Option<crate::direct::Uplink> {
+    imp::current_uplink()
+}
+
+/// Whether Linux policy routing (`ip rule fwmark BYPASS_MARK lookup main`) is active.
+pub fn policy_routing_active() -> bool {
+    #[cfg(target_os = "linux")]
+    return linux::policy_routing_active();
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 pub fn state_path() -> PathBuf {
