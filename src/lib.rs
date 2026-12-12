@@ -13,7 +13,7 @@ pub mod udp;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tokio::net::TcpListener;
@@ -581,9 +581,15 @@ impl Routes {
 
     /// `true` if `src` belongs to the guarded local proxy process (would loop).
     pub async fn is_loop(&self, src: SocketAddr, tcp: bool) -> bool {
+        self.is_loop_since(src, tcp, Instant::now()).await
+    }
+
+    // DNS queries are processed serially. The next queued query can share a
+    // scan made after its arrival even though its lookup starts much later.
+    async fn is_loop_since(&self, src: SocketAddr, tcp: bool, observed: Instant) -> bool {
         let guard = self.state.read().unwrap().guard.clone();
         match guard {
-            Some(g) => g.owns(src, tcp).await,
+            Some(g) => g.owns_since(src, tcp, observed).await,
             None => false,
         }
     }

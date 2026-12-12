@@ -123,11 +123,24 @@ impl Table {
         asked: Instant,
         scan: impl FnOnce() -> HashMap<SocketAddr, u32>,
     ) -> Option<u32> {
+        self.owner_if(local, asked, |_| true, scan)
+    }
+
+    fn owner_if(
+        &mut self,
+        local: SocketAddr,
+        observed: Instant,
+        cacheable: impl FnOnce(u32) -> bool,
+        scan: impl FnOnce() -> HashMap<SocketAddr, u32>,
+    ) -> Option<u32> {
         let found = self.lookup(local);
         let fresh = self
             .scanned
             .is_some_and(|s| s.elapsed() < Duration::from_secs(1));
-        if (found.is_some() && fresh) || self.scanned.is_some_and(|s| s > asked) {
+        // A miss is authoritative only if the socket existed at scan start.
+        if (fresh && found.is_some_and(cacheable))
+            || self.scanned.is_some_and(|started| started > observed)
+        {
             return found;
         }
         self.scanned = Some(Instant::now());
@@ -158,13 +171,16 @@ impl Finder {
 
     /// PID of the process owning the local socket `local`. Blocking.
     pub fn lookup_pid(&self, tcp: bool, local: SocketAddr) -> Option<u32> {
-        let asked = Instant::now();
+        self.lookup_pid_at(tcp, local, Instant::now())
+    }
+
+    fn lookup_pid_at(&self, tcp: bool, local: SocketAddr, observed: Instant) -> Option<u32> {
         let mut t = if tcp {
             self.tcp.lock().unwrap()
         } else {
             self.udp.lock().unwrap()
         };
-        t.owner(local, asked, || imp::scan(tcp))
+        t.owner(local, observed, || imp::scan(tcp))
     }
 
     /// Like [`Self::lookup`], with the process's `argv[0]` (Linux).
@@ -174,7 +190,16 @@ impl Finder {
 
     /// Returns `(pid, owner)` for the local socket `local`. Blocking.
     pub fn lookup_pid_and_owner(&self, tcp: bool, local: SocketAddr) -> Option<(u32, Option<Owner>)> {
-        let pid = self.lookup_pid(tcp, local)?;
+        self.lookup_owner_at(tcp, local, Instant::now())
+    }
+
+    fn lookup_owner_at(
+        &self,
+        tcp: bool,
+        local: SocketAddr,
+        observed: Instant,
+    ) -> Option<(u32, Option<Owner>)> {
+        let pid = self.lookup_pid_at(tcp, local, observed)?;
         let owner = self.owner_for_pid(pid, tcp, local);
         Some((pid, owner))
     }
@@ -271,7 +296,8 @@ impl AppRouter {
         tcp: bool,
     ) -> Option<(u32, Option<Owner>)> {
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.finder.lookup_pid_and_owner(tcp, src))
+        let observed = Instant::now();
+        tokio::task::spawn_blocking(move || this.finder.lookup_owner_at(tcp, src, observed))
             .await
             .ok()
             .flatten()
@@ -285,6 +311,9 @@ pub struct LoopGuard {
     exe: Option<PathBuf>,
     tcp: Mutex<Table>,
     udp: Mutex<Table>,
+    #[cfg(windows)]
+    process: Mutex<imp::GuardProcess>,
+    #[cfg(not(windows))]
     last_rediscover: Mutex<Option<Instant>>,
     warn_state: Mutex<(Option<Instant>, u64)>,
 }
@@ -298,6 +327,9 @@ impl LoopGuard {
             exe,
             tcp: Mutex::new(Table::default()),
             udp: Mutex::new(Table::default()),
+            #[cfg(windows)]
+            process: Mutex::new(imp::GuardProcess::new(pid)),
+            #[cfg(not(windows))]
             last_rediscover: Mutex::new(None),
             warn_state: Mutex::new((None, 0)),
         })
@@ -321,7 +353,41 @@ impl LoopGuard {
     /// Blocking check used when per-app routing is inactive (or for DNS): only
     /// inspects the single guarded PID on Linux/macOS to avoid scanning every process.
     pub fn owns_sync(&self, tcp: bool, local: SocketAddr) -> bool {
-        let asked = Instant::now();
+        self.owns_at(tcp, local, Instant::now())
+    }
+
+    #[cfg(windows)]
+    fn owns_at(&self, tcp: bool, local: SocketAddr, observed: Instant) -> bool {
+        let table = if tcp { &self.tcp } else { &self.udp };
+        let guarded = *self.pid.lock().unwrap();
+        // Cache only positive proxy matches. A port previously held by
+        // another application could already be in use by a new xray.
+        let owner = table.lock().unwrap().owner_if(
+            local,
+            observed,
+            |pid| pid == guarded,
+            || {
+                let running = self.process.lock().unwrap().running(guarded);
+                // While the proxy is alive, avoid hashing unrelated rows.
+                // On exit, use the same snapshot to find its replacement.
+                imp::scan_filtered(tcp, running.then_some(guarded))
+            },
+        );
+        let Some(pid) = owner else { return false };
+        if pid == guarded {
+            return true;
+        }
+        if let Some(want) = &self.exe
+            && imp::exe_path(pid).as_ref() == Some(want)
+        {
+            *self.pid.lock().unwrap() = pid;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(not(windows))]
+    fn owns_at(&self, tcp: bool, local: SocketAddr, asked: Instant) -> bool {
         let cur_pid = *self.pid.lock().unwrap();
         let mut exited = false;
         let found = {
@@ -330,13 +396,18 @@ impl LoopGuard {
             } else {
                 self.udp.lock().unwrap()
             };
-            t.owner(local, asked, || match imp::scan_pid(cur_pid, tcp) {
+            let owner = t.owner(local, asked, || match imp::scan_pid(cur_pid, tcp) {
                 Some(map) => map,
                 None => {
                     exited = true;
                     HashMap::new()
                 }
-            })
+            });
+            if exited {
+                // A missing process is not a snapshot of its replacement.
+                t.scanned = None;
+            }
+            owner
         };
         if found.is_some() {
             return true;
@@ -379,8 +450,26 @@ impl LoopGuard {
     }
 
     pub async fn owns(self: &Arc<Self>, src: SocketAddr, tcp: bool) -> bool {
+        self.owns_since(src, tcp, Instant::now()).await
+    }
+
+    pub(crate) async fn owns_since(
+        self: &Arc<Self>,
+        src: SocketAddr,
+        tcp: bool,
+        observed: Instant,
+    ) -> bool {
+        // The DNS queue often contains a whole burst covered by the last
+        // scan. Avoid a thread-pool round trip for each of those misses.
+        let table = if tcp { &self.tcp } else { &self.udp };
+        if let Ok(table) = table.try_lock()
+            && table.scanned.is_some_and(|start| start > observed)
+            && table.lookup(src).is_none()
+        {
+            return false;
+        }
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.owns_sync(tcp, src))
+        tokio::task::spawn_blocking(move || this.owns_at(tcp, src, observed))
             .await
             .unwrap_or(false)
     }
@@ -723,7 +812,12 @@ const TCP_TIME_WAIT: u32 = 11;
 /// leftover must not hide the process that owns the port now (its flows
 /// would go to the proxy as "unknown").
 #[cfg_attr(not(windows), allow(dead_code))]
-fn read_rows(buf: &[u8], layout: RowLayout, out: &mut HashMap<SocketAddr, u32>) {
+fn read_rows(
+    buf: &[u8],
+    layout: RowLayout,
+    guard: Option<u32>,
+    out: &mut HashMap<SocketAddr, u32>,
+) {
     let u32_at = |off: usize| u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
     if buf.len() < 4 {
         return;
@@ -734,8 +828,11 @@ fn read_rows(buf: &[u8], layout: RowLayout, out: &mut HashMap<SocketAddr, u32>) 
         if base + layout.size > buf.len() {
             break;
         }
-        let port = u16::from_be(u32_at(base + layout.port) as u16);
         let pid = u32_at(base + layout.pid);
+        if guard.is_some_and(|want| want != pid) {
+            continue;
+        }
+        let port = u16::from_be(u32_at(base + layout.port) as u16);
         let lingering = layout
             .state
             .is_some_and(|s| u32_at(base + s) == TCP_TIME_WAIT);
@@ -761,16 +858,17 @@ mod imp {
     //! IP Helper tables with owning pids.
     use std::collections::HashMap;
     use std::net::SocketAddr;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::PathBuf;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, NO_ERROR};
+    use windows_sys::Win32::Foundation::{CloseHandle, NO_ERROR, WAIT_TIMEOUT};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        QueryFullProcessImageNameW, WaitForSingleObject,
     };
 
     /// Rows: (local port in network order in the low 16 bits, pid) at the
@@ -811,6 +909,38 @@ mod imp {
     }
 
     pub fn scan(tcp: bool) -> HashMap<SocketAddr, u32> {
+        scan_filtered(tcp, None)
+    }
+
+    // Keep the handle across scans: Windows may still open an exited
+    // process, and opening/closing a handle per flow is expensive.
+    pub(super) struct GuardProcess {
+        pid: u32,
+        handle: Option<OwnedHandle>,
+    }
+
+    impl GuardProcess {
+        pub(super) fn new(pid: u32) -> Self {
+            // SAFETY: OpenProcess transfers ownership of a non-null handle.
+            let handle = unsafe {
+                let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+                (!raw.is_null()).then(|| OwnedHandle::from_raw_handle(raw))
+            };
+            Self { pid, handle }
+        }
+
+        pub(super) fn running(&mut self, pid: u32) -> bool {
+            if self.pid != pid || self.handle.is_none() {
+                *self = Self::new(pid);
+            }
+            self.handle.as_ref().is_some_and(|handle| {
+                // SAFETY: the handle remains owned throughout this non-blocking wait.
+                unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
+            })
+        }
+    }
+
+    pub(super) fn scan_filtered(tcp: bool, guard: Option<u32>) -> HashMap<SocketAddr, u32> {
         let mut out = HashMap::new();
         let layouts = if tcp {
             // MIB_TCPROW_OWNER_PID: state, laddr, lport, raddr, rport, pid
@@ -868,33 +998,9 @@ mod imp {
             ]
         };
         for (family, layout) in layouts {
-            super::read_rows(&table(tcp, family), layout, &mut out);
+            super::read_rows(&table(tcp, family), layout, guard, &mut out);
         }
         out
-    }
-
-    pub fn scan_pid(pid: u32, tcp: bool) -> Option<HashMap<SocketAddr, u32>> {
-        let mut out: HashMap<SocketAddr, u32> = scan(tcp)
-            .into_iter()
-            .filter(|(_, p)| *p == pid)
-            .collect();
-        if !out.is_empty() {
-            return Some(out);
-        }
-        // SAFETY: handle checked and closed immediately.
-        let alive = unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h.is_null() {
-                false
-            } else {
-                CloseHandle(h);
-                true
-            }
-        };
-        alive.then_some({
-            out.shrink_to_fit();
-            out
-        })
     }
 
     pub fn argv0(_pid: u32, _exe: &std::path::Path) -> Option<PathBuf> {
@@ -934,36 +1040,77 @@ mod tests {
         buf.extend(row(5, 50000, 4242)); // ESTABLISHED, the real owner
         buf.extend(row(TCP_TIME_WAIT, 50000, 0)); // the port's previous connection
         buf.extend(row(5, 50001, 0)); // no owner
+        let layout = RowLayout {
+            size: 24,
+            addr: 4,
+            v6: false,
+            port: 8,
+            pid: 20,
+            state: Some(0),
+        };
         let mut out = HashMap::new();
-        read_rows(
-            &buf,
-            RowLayout {
-                size: 24,
-                addr: 4,
-                v6: false,
-                port: 8,
-                pid: 20,
-                state: Some(0),
-            },
-            &mut out,
-        );
+        read_rows(&buf, layout, None, &mut out);
         let expected: SocketAddr = "0.0.0.0:50000".parse().unwrap();
         assert_eq!(out, HashMap::from([(expected, 4242)]));
         // A truncated table is read up to its last whole row.
-        let mut out = HashMap::new();
-        read_rows(
-            &buf[..4 + 24 + 10],
-            RowLayout {
-                size: 24,
-                addr: 4,
-                v6: false,
-                port: 8,
-                pid: 20,
-                state: Some(0),
-            },
-            &mut out,
-        );
+        out.clear();
+        read_rows(&buf[..4 + 24 + 10], layout, None, &mut out);
         assert_eq!(out, HashMap::from([(expected, 4242)]));
+
+        out.clear();
+        read_rows(&buf, layout, Some(7), &mut out);
+        assert!(out.is_empty());
+        read_rows(&buf, layout, Some(4242), &mut out);
+        assert_eq!(out, HashMap::from([(expected, 4242)]));
+    }
+
+    #[test]
+    fn dns_burst_shares_one_scan_but_a_reused_port_is_checked_again() {
+        let mut table = Table::default();
+        let observed = Instant::now() - Duration::from_millis(1);
+        let mut scans = 0;
+        let guarded = 42;
+        let addr = |port| SocketAddr::from(([198, 19, 233, 1], port));
+        for port in 40000..40256 {
+            let owner = table.owner_if(
+                addr(port),
+                observed,
+                |pid| pid == guarded,
+                || {
+                    scans += 1;
+                    HashMap::from([(addr(40000), 8), (addr(40255), guarded)])
+                },
+            );
+            assert_eq!(owner == Some(guarded), port == 40255);
+        }
+        assert_eq!(scans, 1);
+
+        // If the old proxy exited, the full snapshot had unrelated owners
+        // as well. A new packet on such a port must trigger a fresh scan.
+        let owner = table.owner_if(
+            addr(40000),
+            Instant::now(),
+            |pid| pid == guarded,
+            || HashMap::from([(addr(40000), guarded)]),
+        );
+        assert_eq!(owner, Some(guarded));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_follows_restart_while_old_process_handle_is_open() {
+        let mut old = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        old.wait().unwrap();
+        let guard = LoopGuard::new(std::process::id());
+        *guard.pid.lock().unwrap() = old.id();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(guard.owns_sync(false, udp.local_addr().unwrap()));
+        assert_eq!(*guard.pid.lock().unwrap(), std::process::id());
+        drop(old);
     }
 
     #[test]

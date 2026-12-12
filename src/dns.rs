@@ -24,6 +24,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 struct Query {
+    received: Instant,
     app: SocketAddr,
     dst: SocketAddr,
     data: Vec<u8>,
@@ -65,6 +66,7 @@ impl Dns {
             return;
         }
         let q = Query {
+            received: Instant::now(),
             app,
             dst,
             data: payload.to_vec(),
@@ -140,7 +142,7 @@ async fn worker<S: PacketSink>(
             let Some(mut q) = q else { continue };
 
             if let Some(routes) = &routes
-                && routes.is_loop(q.app, false).await
+                && routes.is_loop_since(q.app, false, q.received).await
             {
                 routes.note_loop_drop("dns", q.app, Some(q.dst));
                 continue;
