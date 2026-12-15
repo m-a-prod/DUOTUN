@@ -2,6 +2,10 @@
 
 pub mod direct;
 pub mod dns;
+mod engine;
+pub use engine::Stack;
+#[cfg(duotun_gvisor)]
+mod gvisor;
 pub mod nat;
 pub mod packet;
 pub mod process;
@@ -23,6 +27,7 @@ use tracing::{debug, info, warn};
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 use crate::dns::Dns;
+use crate::engine::{Engine, Event};
 use crate::nat::Nat;
 use crate::process::{AppRouter, AppRules, LoopGuard};
 use crate::socks5::Socks5;
@@ -31,6 +36,7 @@ use crate::udp::{PacketSink, UdpStack};
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub stack: Stack,
     pub socks: Socks5,
     /// Interface name; on macOS it must look like `utunN`. `None` lets the OS pick.
     pub tun_name: Option<String>,
@@ -66,6 +72,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            stack: Stack::System,
             socks: Socks5 {
                 server: "127.0.0.1:10808".parse().unwrap(),
                 auth: None,
@@ -153,6 +160,7 @@ pub async fn run_with_handle(
     shutdown: impl Future<Output = ()>,
     ready: impl FnOnce(String, TunHandle),
 ) -> Result<()> {
+    let engine = Engine::new(cfg.stack, cfg.mtu).context("starting packet stack")?;
     raise_fd_limit();
     let started = std::time::Instant::now();
     if cfg.auto_route {
@@ -208,15 +216,20 @@ pub async fn run_with_handle(
     }
     let tun_name = dev.name()?;
     info!(
-        "tun {tun_name} up, mtu {}, in {:.2} s",
+        stack = ?cfg.stack, "tun {tun_name} up, mtu {}, in {:.2} s",
         cfg.mtu,
         started.elapsed().as_secs_f32()
     );
 
-    let l4 = bind_retry(SocketAddr::new(cfg.v4.into(), 0)).await?;
-    let l6 = match cfg.v6 {
-        Some((v6, _)) => Some(bind_retry(SocketAddr::new(v6.into(), 0)).await?),
-        None => None,
+    let listeners = if cfg.stack.system_tcp() {
+        let v4 = bind_retry(SocketAddr::new(cfg.v4.into(), 0)).await?;
+        let v6 = match cfg.v6 {
+            Some((v6, _)) => Some(bind_retry(SocketAddr::new(v6.into(), 0)).await?),
+            None => None,
+        };
+        Some((v4, v6))
+    } else {
+        None
     };
 
     let mut bypass = cfg.bypass.clone();
@@ -253,7 +266,7 @@ pub async fn run_with_handle(
     ready(tun_name.clone(), TunHandle { tx: switch_tx });
     let cancel = CancellationToken::new();
     let result = tokio::select! {
-        r = serve(&cfg, dev.clone(), l4, l6, sys_cfg.clone(), undo.clone(), switch_rx, cancel.clone()) => r,
+        r = serve(&cfg, dev.clone(), listeners, engine, sys_cfg.clone(), undo.clone(), switch_rx, cancel.clone()) => r,
         _ = follow_network(sys_cfg.clone(), undo.clone()) => Ok(()),
         _ = shutdown => {
             info!("shutting down");
@@ -305,8 +318,8 @@ async fn follow_network(
 async fn serve(
     cfg: &Config,
     dev: Arc<AsyncDevice>,
-    l4: TcpListener,
-    l6: Option<TcpListener>,
+    listeners: Option<(TcpListener, Option<TcpListener>)>,
+    mut engine: Engine,
     sys_cfg: Arc<Mutex<sys::SysConfig>>,
     undo: Option<Arc<Mutex<sys::UndoLog>>>,
     mut switch_rx: mpsc::Receiver<(SwitchUpdate, oneshot::Sender<Result<()>>)>,
@@ -338,23 +351,6 @@ async fn serve(
     #[cfg(target_os = "linux")]
     let ebpf_cfg = Arc::new(Mutex::new((cfg.apps.clone(), cfg.ignore_pid)));
     let (dns_tx, dns_rx) = watch::channel(socks.clone());
-    let nat = Arc::new(Nat::default());
-    let tcp = TcpStack {
-        nat: nat.clone(),
-        v4: Endpoint {
-            local: cfg.v4.into(),
-            peer: cfg.v4_peer.into(),
-            port: l4.local_addr()?.port(),
-        },
-        v6: match (&l6, cfg.v6) {
-            (Some(l), Some((local, peer))) => Some(Endpoint {
-                local: local.into(),
-                peer: peer.into(),
-                port: l.local_addr()?.port(),
-            }),
-            _ => None,
-        },
-    };
     let sink = Arc::new(TunSink(dev.clone()));
     let udp = UdpStack::new(sink.clone(), routes.clone(), cancel.clone());
     let dns = cfg.dns.map(|upstream| {
@@ -410,9 +406,7 @@ async fn serve(
                 if !socks_ip.is_loopback() && !bypass.contains(&socks_ip) {
                     bypass.push(socks_ip);
                 }
-                let route_res = if auto_route
-                    && let Some(undo) = undo.clone()
-                {
+                let route_res = if auto_route && let Some(undo) = undo.clone() {
                     let sys_cfg = sys_cfg.clone();
                     match tokio::task::spawn_blocking(move || {
                         let mut cfg = sys_cfg.lock().unwrap();
@@ -441,7 +435,9 @@ async fn serve(
                     if let Some(f) = ebpf_switch.clone() {
                         let apps = update.apps;
                         let ignore_pid = update.ignore_pid;
-                        let _ = tokio::task::spawn_blocking(move || f.sync(apps.as_ref(), ignore_pid)).await;
+                        let _ =
+                            tokio::task::spawn_blocking(move || f.sync(apps.as_ref(), ignore_pid))
+                                .await;
                     }
                 }
                 let _ = dns_tx.send(new_socks.clone());
@@ -450,24 +446,46 @@ async fn serve(
             }
         });
     }
-    tasks.spawn(tcp::serve(
-        l4,
-        nat.clone(),
-        cfg.v4_peer.into(),
-        routes.clone(),
-        cfg.dns,
-        cancel.clone(),
-    ));
-    if let (Some(l), Some((_, peer))) = (l6, cfg.v6) {
+    let nat = Arc::new(Nat::default());
+    let tcp = if let Some((l4, l6)) = listeners {
+        let tcp = TcpStack {
+            nat: nat.clone(),
+            v4: Endpoint {
+                local: cfg.v4.into(),
+                peer: cfg.v4_peer.into(),
+                port: l4.local_addr()?.port(),
+            },
+            v6: match (&l6, cfg.v6) {
+                (Some(l), Some((local, peer))) => Some(Endpoint {
+                    local: local.into(),
+                    peer: peer.into(),
+                    port: l.local_addr()?.port(),
+                }),
+                _ => None,
+            },
+        };
         tasks.spawn(tcp::serve(
-            l,
+            l4,
             nat.clone(),
-            peer.into(),
+            cfg.v4_peer.into(),
             routes.clone(),
             cfg.dns,
             cancel.clone(),
         ));
-    }
+        if let (Some(l), Some((_, peer))) = (l6, cfg.v6) {
+            tasks.spawn(tcp::serve(
+                l,
+                nat.clone(),
+                peer.into(),
+                routes.clone(),
+                cfg.dns,
+                cancel.clone(),
+            ));
+        }
+        Some(tcp)
+    } else {
+        None
+    };
     {
         let nat = nat.clone();
         let udp = udp.clone();
@@ -481,30 +499,33 @@ async fn serve(
         });
     }
 
+    let datagram = |src: SocketAddr, dst: SocketAddr, payload: &[u8]| match &dns {
+        Some(dns) if dst.port() == 53 => dns.query(src, dst, payload),
+        _ => udp.handle(src, dst, payload),
+    };
     let mut buf = vec![0u8; 65536];
     loop {
         tokio::select! {
+            event = engine.next(), if cfg.stack != Stack::System => match event? {
+                Event::Packet(pkt) => sink.send(pkt).await,
+                Event::Udp(flow, data) => datagram(flow.src, flow.dst, &data),
+                Event::Tcp(flow, stream) => {
+                    tokio::spawn(tcp::relay(stream, flow, routes.clone(), cfg.dns, cancel.clone()));
+                }
+            },
             n = dev.recv(&mut buf) => {
                 let n = n.context("reading from TUN")?;
                 let pkt = &mut buf[..n];
                 let Some(p) = packet::parse(pkt) else { continue };
-                match p.proto {
-                    packet::PROTO_TCP => {
-                        if tcp.handle(pkt, &p) {
-                            let end = p.end;
-                            if let Err(e) = dev.send(&pkt[..end]).await {
-                                debug!("tun write failed: {e}");
-                            }
-                        }
+                if !p.is_v4() && cfg.v6.is_none() { continue; }
+                if p.proto == packet::PROTO_TCP && let Some(tcp) = &tcp {
+                    if tcp.handle(pkt, &p) && let Err(e) = dev.send(&pkt[..p.end]).await {
+                        debug!("tun write failed: {e}");
                     }
-                    packet::PROTO_UDP => {
-                        let payload = packet::udp_payload(pkt, &p);
-                        match &dns {
-                            Some(dns) if p.dst.port() == 53 => dns.query(p.src, p.dst, payload),
-                            _ => udp.handle(p.src, p.dst, payload),
-                        }
-                    }
-                    _ => {}
+                } else if cfg.stack == Stack::System {
+                    datagram(p.src, p.dst, packet::udp_payload(pkt, &p));
+                } else {
+                    engine.push(&pkt[..p.end]);
                 }
             }
             Some(r) = tasks.join_next() => {
@@ -524,10 +545,7 @@ fn build_apps(
 ) -> Option<(Arc<AppRouter>, Option<Arc<Socks5>>)> {
     let rules = apps?;
     info!(mode = ?rules.mode, apps = ?rules.apps, "per-app routing");
-    Some((
-        AppRouter::new(rules.clone()),
-        direct.cloned().map(Arc::new),
-    ))
+    Some((AppRouter::new(rules.clone()), direct.cloned().map(Arc::new)))
 }
 
 /// Outcome of routing a flow entering the TUN.

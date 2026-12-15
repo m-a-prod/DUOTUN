@@ -28,6 +28,9 @@ struct RunArgs {
     socks_user: Option<String>,
     #[arg(long, requires = "socks_user")]
     socks_pass: Option<String>,
+    /// TCP/IP stack. Mixed uses system TCP and gVisor UDP.
+    #[arg(long, value_enum, default_value_t = duotun::Stack::System)]
+    stack: duotun::Stack,
     /// TUN interface name (macOS: utunN).
     #[arg(long)]
     name: Option<String>,
@@ -98,6 +101,7 @@ async fn run(a: RunArgs) -> Result<()> {
             server: a.socks,
             auth: a.socks_user.zip(a.socks_pass),
         },
+        stack: a.stack,
         tun_name: a.name,
         mtu: a.mtu,
         dns: (!a.no_dns_hijack).then_some(a.dns),

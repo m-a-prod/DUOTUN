@@ -94,6 +94,13 @@ fn finish(
     if end < l4 + min {
         return None;
     }
+    // Both UDP paths must agree on the payload boundary.
+    if proto == PROTO_UDP {
+        let len = u16::from_be_bytes([pkt[l4 + 4], pkt[l4 + 5]]) as usize;
+        if len != end - l4 {
+            return None;
+        }
+    }
     let sport = u16::from_be_bytes([pkt[l4], pkt[l4 + 1]]);
     let dport = u16::from_be_bytes([pkt[l4 + 2], pkt[l4 + 3]]);
     Some(Parsed {
@@ -255,6 +262,18 @@ fn csum_replace(csum: u16, old: &[u8], new: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_udp_length_is_dropped() {
+        let mut frame = build_udp(
+            "192.0.2.1:50000".parse().unwrap(),
+            "192.0.2.2:53".parse().unwrap(),
+            b"dns",
+        )
+        .unwrap();
+        frame[24..26].copy_from_slice(&100u16.to_be_bytes());
+        assert!(parse(&frame).is_none());
+    }
 
     fn full_tcp_csum(pkt: &[u8], p: &Parsed) -> u16 {
         let seg = &pkt[p.l4..p.end];

@@ -16,9 +16,8 @@ as a standalone command-line tool.
 
 ## Features
 
-- **Kernel TCP stack.** No userspace TCP implementation: connections are NATed to a
-  local listener and terminated by the operating system (the same approach as
-  sing-box `stack: system`).
+- **Selectable TCP/IP stack.** System uses the kernel TCP stack by default.
+  Other engines share the same routing, DNS and proxy policies.
 - **TCP, UDP and DNS.** TCP via SOCKS5 CONNECT, UDP via SOCKS5 UDP ASSOCIATE
   (full-cone), every port-53 query (UDP and TCP) to a chosen upstream through the
   proxy.
@@ -32,7 +31,28 @@ as a standalone command-line tool.
   applied; the next start or `duotun cleanup` reverts anything left behind.
 - **Fast bring-up.** The TUN is ready in well under a second on all platforms.
 
-## How it works
+## Packet stacks
+
+Set `Config::stack` or pass `--stack` when starting the tunnel.
+
+| Value | TCP | UDP input | Availability |
+|---|---|---|---|
+| `system` (default) | Kernel via local NAT | DUOTUN | All targets |
+| `gvisor` | gVisor netstack | gVisor netstack | macOS and Linux on arm64 and x86_64 |
+| `mixed` | Kernel via local NAT | gVisor netstack | macOS and Linux on arm64 and x86_64 |
+
+DUOTUN always selects upstream sockets using the original app endpoints.
+UDP replies use the shared full-cone relay and packet builder. DNS interception
+applies to TCP and UDP port 53. Changing the stack requires a new tunnel.
+An upstream switch keeps the running stack. The TUN accepts TCP and UDP
+only, so use HTTP to check connectivity.
+
+Building for macOS or Linux on arm64 or x86_64 requires Go 1.23.1 or later
+with cgo and a C compiler for the target. Cargo embeds the pinned Go
+module in `netstack/` as a static library. No Go installation is needed
+at runtime. See [Go dependency notices](netstack/LICENSES.txt).
+
+## How System works
 
 ```
 app ──► TUN ──► duotun ──NAT──► kernel TCP ──► listener ──► SOCKS5 CONNECT ──► proxy
@@ -98,6 +118,7 @@ sudo ./target/release/duotun run --socks 127.0.0.1:10808 --bypass proxy.example.
 
 | Option | Default | Description |
 |---|---|---|
+| `--stack` | `system` | TCP/IP engine (see Packet stacks) |
 | `--socks` | `127.0.0.1:10808` | SOCKS5 server to forward traffic to |
 | `--socks-user`, `--socks-pass` | — | SOCKS5 credentials |
 | `--bypass` | — | proxy server host or IP routed around the TUN; repeatable |

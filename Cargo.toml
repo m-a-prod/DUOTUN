@@ -1,6 +1,6 @@
 [package]
 name = "duotun"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Route all traffic through a SOCKS5 proxy (xray) via a TUN device, without DNS leaks"
 license = "MIT"
@@ -21,3 +21,6 @@ libc = "0.2.189"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Threading"] }
+
+[dev-dependencies]
+etherparse = "0.16"
