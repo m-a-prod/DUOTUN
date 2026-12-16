@@ -52,39 +52,11 @@ pub fn apply(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
     // 2. Everything else into the TUN. Two /1 halves beat 0.0.0.0/0 without touching the default route.
     let tun = cfg.tun_name.as_str();
     for net in ["0.0.0.0/1", "128.0.0.0/1"] {
-        log.push_cmd(&[
-            "/sbin/route",
-            "-n",
-            "delete",
-            "-net",
-            net,
-            "-interface",
-            tun,
-        ])?;
-        run(&["/sbin/route", "-n", "add", "-net", net, "-interface", tun])?;
+        add_network("-inet", net, tun, log)?;
     }
     if cfg.ipv6.is_some() {
         for net in ["::/1", "8000::/1"] {
-            log.push_cmd(&[
-                "/sbin/route",
-                "-n",
-                "delete",
-                "-inet6",
-                "-net",
-                net,
-                "-interface",
-                tun,
-            ])?;
-            run(&[
-                "/sbin/route",
-                "-n",
-                "add",
-                "-inet6",
-                "-net",
-                net,
-                "-interface",
-                tun,
-            ])?;
+            add_network("-inet6", net, tun, log)?;
         }
     }
 
@@ -146,6 +118,31 @@ fn block_dns_outside_tun(tun: &str, log: &mut UndoLog) -> Result<()> {
     Ok(())
 }
 
+fn add_network(family: &str, net: &str, tun: &str, log: &mut UndoLog) -> Result<()> {
+    log.add_route(
+        &[
+            "/sbin/route",
+            "-n",
+            "add",
+            family,
+            "-net",
+            net,
+            "-interface",
+            tun,
+        ],
+        &[
+            "/sbin/route",
+            "-n",
+            "delete",
+            family,
+            "-net",
+            net,
+            "-interface",
+            tun,
+        ],
+    )
+}
+
 fn route_private_nets(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
     let tun = cfg.tun_name.as_str();
     let mut routes = Vec::new();
@@ -159,39 +156,8 @@ fn route_private_nets(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
     }
     for cidr in super::private_split_routes(&routes) {
         let half = cidr.format();
-        if cidr.is_ipv4() {
-            log.push_cmd(&[
-                "/sbin/route",
-                "-n",
-                "delete",
-                "-net",
-                &half,
-                "-interface",
-                tun,
-            ])?;
-            run(&["/sbin/route", "-n", "add", "-net", &half, "-interface", tun])?;
-        } else {
-            log.push_cmd(&[
-                "/sbin/route",
-                "-n",
-                "delete",
-                "-inet6",
-                "-net",
-                &half,
-                "-interface",
-                tun,
-            ])?;
-            run(&[
-                "/sbin/route",
-                "-n",
-                "add",
-                "-inet6",
-                "-net",
-                &half,
-                "-interface",
-                tun,
-            ])?;
-        }
+        let family = if cidr.is_ipv4() { "-inet" } else { "-inet6" };
+        add_network(family, &half, tun, log)?;
         info!("private route {half} -> {tun}");
     }
     Ok(())
@@ -253,15 +219,6 @@ fn ensure_scoped_default(v6: bool, via: &DefaultRoute, log: &mut UndoLog) -> Res
         return Ok(());
     }
 
-    log.push_cmd(&[
-        "/sbin/route",
-        "-n",
-        "delete",
-        family,
-        "default",
-        "-ifscope",
-        &via.iface,
-    ])?;
     let mut add = vec!["/sbin/route", "-n", "add", family, "default"];
     match &via.gateway {
         Some(gateway) => add.push(gateway),
@@ -269,7 +226,9 @@ fn ensure_scoped_default(v6: bool, via: &DefaultRoute, log: &mut UndoLog) -> Res
     }
     add.extend(["-ifscope", via.iface.as_str()]);
     // Best effort: without it only direct (bypassing) traffic breaks, the tunnel still works.
-    match run(&add) {
+    let mut undo = add.clone();
+    undo[2] = "delete";
+    match log.add_route(&add, &undo) {
         Ok(_) => {
             info!(iface = %via.iface, ipv6 = v6, "scoped uplink route ready for direct connections")
         }
@@ -288,17 +247,30 @@ fn add_host_route(ip: IpAddr, via: &DefaultRoute, log: &mut UndoLog) -> Result<(
         None => vec!["-interface", via.iface.as_str()],
     };
 
-    log.push_cmd(&["/sbin/route", "-n", "delete", family, "-host", &ip_s])?;
     let mut add = vec!["/sbin/route", "-n", "add", family, "-host", &ip_s];
     add.extend(&target);
-    if run(&add).is_err() {
-        // Route already exists (e.g. left over by someone else): take it over.
-        let mut change = vec!["/sbin/route", "-n", "change", family, "-host", &ip_s];
-        change.extend(&target);
-        run(&change)?;
-    }
+    let mut undo = add.clone();
+    undo[2] = "delete";
+    log.add_route(&add, &undo)?;
     info!("bypass {ip} -> {}", via.iface);
     Ok(())
+}
+
+// A scoped entry only applies to sockets bound to its interface. An
+// unscoped host route already beats our /1 routes and must stay untouched.
+fn host_routes(output: &str) -> impl Iterator<Item = IpAddr> + '_ {
+    output.lines().filter_map(|line| {
+        let mut cols = line.split_whitespace();
+        let dst = cols.next()?;
+        let flags = cols.nth(1)?;
+        if flags.contains('I') {
+            return None;
+        }
+        let (addr, suffix) = dst.split_once('/').unwrap_or((dst, ""));
+        let ip: IpAddr = addr.split('%').next()?.parse().ok()?;
+        let host = if ip.is_ipv4() { "32" } else { "128" };
+        (suffix == host || (suffix.is_empty() && flags.contains('H'))).then_some(ip)
+    })
 }
 
 fn add_bypass_routes(
@@ -307,7 +279,18 @@ fn add_bypass_routes(
     v6: Option<&DefaultRoute>,
     log: &mut UndoLog,
 ) -> Result<()> {
+    let mut existing = std::collections::HashSet::new();
+    for (v4_family, name) in [(true, "inet"), (false, "inet6")] {
+        if ips.iter().any(|ip| ip.is_ipv4() == v4_family) {
+            let out = run(&["/usr/sbin/netstat", "-rn", "-f", name])?;
+            existing.extend(host_routes(&out));
+        }
+    }
     for ip in ips {
+        if !existing.insert(*ip) {
+            debug!("preserving existing host route for {ip}");
+            continue;
+        }
         let route = match ip {
             IpAddr::V4(_) => v4,
             IpAddr::V6(_) => match v6 {
@@ -329,40 +312,76 @@ pub fn add_bypass(_tun: &str, ips: &[IpAddr], log: &mut UndoLog) -> Result<()> {
     add_bypass_routes(ips, &v4, v6.as_ref(), log)
 }
 
-pub fn remove_bypass(_tun: &str, ips: &[IpAddr]) {
+pub fn remove_bypass(ips: &[IpAddr], log: &mut UndoLog) -> Result<()> {
     for ip in ips {
         let family = if ip.is_ipv4() { "-inet" } else { "-inet6" };
-        let ip_s = ip.to_string();
-        if let Err(e) = run(&["/sbin/route", "-n", "delete", family, "-host", &ip_s]) {
-            debug!("remove bypass {ip_s} failed (usually harmless): {e}");
-        }
+        log.remove_route(&[
+            "/sbin/route",
+            "-n",
+            "delete",
+            family,
+            "-host",
+            &ip.to_string(),
+        ])?;
     }
+    Ok(())
+}
+
+fn networksetup(args: &[&str]) -> Result<String> {
+    let mut cmd = vec!["/usr/sbin/networksetup"];
+    cmd.extend_from_slice(args);
+    let output = run(&cmd)?;
+    if output.contains("** Error") {
+        bail!("networksetup: {}", output.trim());
+    }
+    Ok(output)
+}
+
+fn dns_servers(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|s| {
+            s.split('%')
+                .next()
+                .is_some_and(|addr| addr.parse::<IpAddr>().is_ok())
+        })
+        .map(String::from)
+        .collect()
+}
+
+pub(super) fn restore_dns(service: &str, server: &str, previous: &[String]) -> Result<()> {
+    let current = networksetup(&["-getdnsservers", service])?;
+    if dns_servers(&current) != [server] {
+        info!("DNS for {service} was changed externally, keeping it");
+        return Ok(());
+    }
+    let mut args = vec!["-setdnsservers", service];
+    args.extend(previous.iter().map(String::as_str));
+    networksetup(&args)?;
+    Ok(())
 }
 
 fn set_dns(server: &str, log: &mut UndoLog) -> Result<()> {
-    let services = run(&["/usr/sbin/networksetup", "-listallnetworkservices"])?;
+    let services = networksetup(&["-listallnetworkservices"])?;
     // First line is a legend; disabled services are prefixed with '*'.
     for svc in services
         .lines()
         .skip(1)
         .filter(|s| !s.starts_with('*') && !s.is_empty())
     {
-        let current = run(&["/usr/sbin/networksetup", "-getdnsservers", svc])?;
-        let mut restore: Vec<String> = current
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.parse::<IpAddr>().is_ok())
-            // A leftover from a crashed run (ours or another TUN client) is not worth restoring.
-            .filter(|l| *l != server)
-            .map(String::from)
-            .collect();
-        if restore.is_empty() {
-            restore.push("Empty".into());
+        let current = networksetup(&["-getdnsservers", svc])?;
+        let mut previous = dns_servers(&current);
+        previous.retain(|s| s != server);
+        if previous.is_empty() {
+            previous.push("Empty".into());
         }
-        let mut undo = vec!["/usr/sbin/networksetup", "-setdnsservers", svc];
-        undo.extend(restore.iter().map(String::as_str));
-        log.push_cmd(&undo)?;
-        run(&["/usr/sbin/networksetup", "-setdnsservers", svc, server])?;
+        log.push(super::Undo::MacDns {
+            service: svc.to_owned(),
+            server: server.to_owned(),
+            previous,
+        })?;
+        networksetup(&["-setdnsservers", svc, server])?;
         info!("dns for \"{svc}\" -> {server}");
     }
     log.push_cmd(&["/usr/bin/killall", "-HUP", "mDNSResponder"])?;
@@ -377,6 +396,27 @@ fn flush_dns_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unscoped_exact_hosts_are_preserved() {
+        let table = "Destination Gateway Flags Netif
+203.0.113.1 192.0.2.1 UGHS en0
+203.0.113.2 192.0.2.1 UGHIS en1
+203.0.113.0/24 192.0.2.1 UGS en0
+203.0.113.3/32 link#4 UCS en0
+2001:db8::1 fe80::1%en0 UGHS en0";
+        let hosts: Vec<_> = host_routes(table).map(|ip| ip.to_string()).collect();
+        assert_eq!(hosts, ["203.0.113.1", "203.0.113.3", "2001:db8::1"]);
+    }
+
+    #[test]
+    fn recognizes_manual_dns_changes_and_scoped_servers() {
+        let server = "198.19.233.2";
+        assert_eq!(dns_servers("198.19.233.2\n"), [server]);
+        assert_ne!(dns_servers("198.19.233.2\n1.1.1.1"), [server]);
+        assert_eq!(dns_servers("fe80::1%en0\n"), ["fe80::1%en0"]);
+        assert!(dns_servers("There aren't any DNS Servers set on Wi-Fi.").is_empty());
+    }
 
     #[test]
     fn unscoped_default_is_not_enough_for_bound_connections() {

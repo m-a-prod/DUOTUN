@@ -26,13 +26,6 @@ use tracing::{debug, info, warn};
 use super::{BYPASS_MARK, RunError, SysConfig, Undo, UndoLog, run};
 use crate::direct::{Uplink, UplinkIf};
 
-const ROUTING_TABLE: &str = "53479";
-const PREF_MARK: &str = "5190";
-const PREF_TUN_SUBNET: &str = "5195";
-const PREF_LINK_LOCAL: &str = "5196";
-const PREF_MAIN_SUPPRESS: &str = "5200";
-const PREF_TUN_TABLE: &str = "5210";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DefaultRoute {
     gateway: Option<String>,
@@ -87,11 +80,11 @@ pub fn apply(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
     route_bypass(cfg, &v4, v6.as_ref(), log)?;
 
     *PRIVATE_ROUTES.lock().unwrap() = Some(HashSet::new());
+    let checkpoint = log.steps.len();
     match apply_policy_routing(cfg, log) {
         Ok(()) => {
             POLICY_ROUTING.store(true, Ordering::Relaxed);
             info!(
-                table = ROUTING_TABLE,
                 mark = format_args!("{BYPASS_MARK:#x}"),
                 "policy routing active for {tun}"
             );
@@ -99,7 +92,7 @@ pub fn apply(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
         Err(e) => {
             POLICY_ROUTING.store(false, Ordering::Relaxed);
             warn!("policy routing unavailable ({e:#}); falling back to /1 split routes");
-            cleanup_policy_routing(cfg.ipv6.is_some());
+            log.revert_since(checkpoint);
             apply_split_routes(cfg, log)?;
         }
     }
@@ -162,139 +155,86 @@ fn install_family_policy(
     host_suppress: &str,
     log: &mut UndoLog,
 ) -> Result<()> {
-    // Clear any leftovers of an unclean shutdown before adding rules.
-    for pref in [
-        PREF_MARK,
-        PREF_TUN_SUBNET,
-        PREF_LINK_LOCAL,
-        PREF_MAIN_SUPPRESS,
-        PREF_TUN_TABLE,
-    ] {
-        let _ = run(&["ip", family, "rule", "del", "pref", pref]);
-    }
-    log.push_cmd(&["ip", family, "route", "flush", "table", ROUTING_TABLE])?;
-    run(&[
-        "ip",
-        family,
-        "route",
-        "replace",
-        "default",
-        "dev",
-        tun,
-        "table",
-        ROUTING_TABLE,
-    ])?;
+    // Choose unused priorities and a private table before writing any rules.
+    // Other VPNs can already own 5210, including on an otherwise clean boot.
+    let rules = run(&["ip", "-j", "-N", family, "rule", "show"])?;
+    let routes = run(&["ip", "-j", "-N", family, "route", "show", "table", "all"])?;
+    let (base, table) = policy_slots(&rules, &routes)?;
+    let table = table.to_string();
+    log.add_route(
+        &[
+            "ip", family, "route", "add", "default", "dev", tun, "table", &table,
+        ],
+        &[
+            "ip", family, "route", "del", "default", "dev", tun, "table", &table,
+        ],
+    )?;
 
-    // Bypassed/marked sockets (eBPF bypass apps, xray, duotun direct sockets)
-    // go straight to `main` and exit via the physical uplink with 0 TUN hops.
-    log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_MARK])?;
-    run(&[
-        "ip", family, "rule", "add", "pref", PREF_MARK, "fwmark", mark, "lookup", "main",
-    ])?;
-
+    let mut rule = |offset: u32, spec: &[&str]| -> Result<()> {
+        let pref = (base + offset).to_string();
+        let mut cmd = vec!["ip", family, "rule", "add", "pref", &pref];
+        cmd.extend_from_slice(spec);
+        let mut undo = cmd.clone();
+        undo[3] = "del";
+        log.add_route(&cmd, &undo)
+    };
+    rule(0, &["fwmark", mark, "lookup", "main"])?;
     if route_private {
-        // Keep the TUN subnet and link-local reachable, plus `/32` (`/128`) proxy
-        // bypass routes in `main`; everything else (including private LAN/CGNAT)
-        // falls into `ROUTING_TABLE` (the TUN).
-        log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_TUN_SUBNET])?;
-        run(&[
-            "ip",
-            family,
-            "rule",
-            "add",
-            "pref",
-            PREF_TUN_SUBNET,
-            "to",
-            tun_subnet,
-            "lookup",
-            "main",
-        ])?;
+        rule(5, &["to", tun_subnet, "lookup", "main"])?;
         if let Some(ll) = link_local {
-            log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_LINK_LOCAL])?;
-            run(&[
-                "ip",
-                family,
-                "rule",
-                "add",
-                "pref",
-                PREF_LINK_LOCAL,
-                "to",
-                ll,
-                "lookup",
-                "main",
-            ])?;
+            rule(6, &["to", ll, "lookup", "main"])?;
         }
-        log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_MAIN_SUPPRESS])?;
-        run(&[
-            "ip",
-            family,
-            "rule",
-            "add",
-            "pref",
-            PREF_MAIN_SUPPRESS,
-            "lookup",
-            "main",
-            "suppress_prefixlength",
-            host_suppress,
-        ])?;
-    } else {
-        // Non-default routes in `main` (LAN, TUN subnet, `/32` proxy bypass) win;
-        // default traffic falls through to `ROUTING_TABLE` (the TUN).
-        log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_MAIN_SUPPRESS])?;
-        run(&[
-            "ip",
-            family,
-            "rule",
-            "add",
-            "pref",
-            PREF_MAIN_SUPPRESS,
-            "lookup",
-            "main",
-            "suppress_prefixlength",
-            "0",
-        ])?;
     }
-
-    log.push_cmd(&["ip", family, "rule", "del", "pref", PREF_TUN_TABLE])?;
-    run(&[
-        "ip",
-        family,
-        "rule",
-        "add",
-        "pref",
-        PREF_TUN_TABLE,
-        "lookup",
-        ROUTING_TABLE,
-    ])?;
+    // Preserve host bypass routes; normally all non-default main routes win.
+    rule(
+        10,
+        &[
+            "lookup",
+            "main",
+            "suppress_prefixlength",
+            if route_private { host_suppress } else { "0" },
+        ],
+    )?;
+    rule(20, &["lookup", &table])?;
+    info!(family, table, base, "policy routes installed");
     Ok(())
 }
 
-fn cleanup_policy_routing(has_v6: bool) {
-    let families: &[&str] = if has_v6 { &["-4", "-6"] } else { &["-4"] };
-    for family in families {
-        for pref in [
-            PREF_MARK,
-            PREF_TUN_SUBNET,
-            PREF_LINK_LOCAL,
-            PREF_MAIN_SUPPRESS,
-            PREF_TUN_TABLE,
-        ] {
-            let _ = run(&["ip", family, "rule", "del", "pref", pref]);
-        }
-        let _ = run(&["ip", family, "route", "flush", "table", ROUTING_TABLE]);
-    }
+fn policy_slots(rules: &str, routes: &str) -> Result<(u32, u32)> {
+    let rules: Vec<serde_json::Value> = serde_json::from_str(rules)?;
+    let routes: Vec<serde_json::Value> = serde_json::from_str(routes)?;
+    let priorities: HashSet<_> = rules
+        .iter()
+        .filter_map(|r| r["priority"].as_u64())
+        .collect();
+    let tables: HashSet<u64> = rules
+        .iter()
+        .chain(&routes)
+        .filter_map(|r| {
+            let t = &r["table"];
+            t.as_u64().or_else(|| t.as_str()?.parse().ok())
+        })
+        .collect();
+    let base = (1..=5190)
+        .rev()
+        .find(|&p| (p..=p + 20).all(|n| !priorities.contains(&n)))
+        .context("no free rule priority range")?;
+    let table = (53479..=65535)
+        .find(|n| !tables.contains(n))
+        .context("no free routing table")?;
+    Ok((base as u32, table as u32))
 }
 
 fn apply_split_routes(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
     let tun = cfg.tun_name.as_str();
     for net in ["0.0.0.0/1", "128.0.0.0/1"] {
         log.push_cmd(&["ip", "-4", "route", "del", net, "dev", tun])?;
-        run(&["ip", "-4", "route", "replace", net, "dev", tun])?;
+        run(&["ip", "-4", "route", "add", net, "dev", tun])?;
     }
     if cfg.ipv6.is_some() {
         for net in ["::/1", "8000::/1"] {
             log.push_cmd(&["ip", "-6", "route", "del", net, "dev", tun])?;
-            run(&["ip", "-6", "route", "replace", net, "dev", tun])?;
+            run(&["ip", "-6", "route", "add", net, "dev", tun])?;
         }
     }
     if cfg.route_private {
@@ -325,6 +265,7 @@ pub fn refresh(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
         v4.gateway.as_deref().unwrap_or("link")
     );
     loose_rp_filter(&v4.dev, log)?;
+    remove_bypass(&cfg.bypass, log)?;
     route_bypass(cfg, &v4, v6.as_ref(), log)?;
     *current = Some((v4, v6));
     Ok(())
@@ -354,7 +295,7 @@ fn route_private_nets(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
         }
         let family = if cidr.is_ipv4() { "-4" } else { "-6" };
         log.push_cmd(&["ip", family, "route", "del", &half, "dev", tun])?;
-        run(&["ip", family, "route", "replace", &half, "dev", tun])?;
+        run(&["ip", family, "route", "add", &half, "dev", tun])?;
         info!("private route {half} -> {tun}");
     }
     Ok(())
@@ -388,13 +329,21 @@ fn route_bypass_ips(
             },
         };
         let dst = format!("{ip}/{prefix}");
-        log.push_cmd(&["ip", family, "route", "del", &dst])?;
-        let mut add = vec!["ip", family, "route", "replace", &dst];
+        if !run(&["ip", family, "route", "show", "exact", &dst])?
+            .trim()
+            .is_empty()
+        {
+            debug!("preserving existing host route for {ip}");
+            continue;
+        }
+        let mut add = vec!["ip", family, "route", "add", &dst];
         if let Some(gw) = &route.gateway {
             add.extend(["via", gw.as_str()]);
         }
         add.extend(["dev", route.dev.as_str()]);
-        run(&add)?;
+        let mut undo = add.clone();
+        undo[3] = "del";
+        log.add_route(&add, &undo)?;
         info!("bypass {ip} -> {}", route.dev);
     }
     Ok(())
@@ -413,17 +362,16 @@ pub fn add_bypass(tun: &str, ips: &[IpAddr], log: &mut UndoLog) -> Result<()> {
     route_bypass_ips(ips, &v4, v6.as_ref(), log)
 }
 
-pub fn remove_bypass(_tun: &str, ips: &[IpAddr]) {
+pub fn remove_bypass(ips: &[IpAddr], log: &mut UndoLog) -> Result<()> {
     for ip in ips {
         let (family, prefix) = match ip {
             IpAddr::V4(_) => ("-4", 32),
             IpAddr::V6(_) => ("-6", 128),
         };
         let dst = format!("{ip}/{prefix}");
-        if let Err(e) = run(&["ip", family, "route", "del", &dst]) {
-            debug!("remove bypass {dst} failed (usually harmless): {e}");
-        }
+        log.remove_route(&["ip", family, "route", "del", &dst])?;
     }
+    Ok(())
 }
 
 /// The effective mode is max(all, dev): strict (1) drops replies to sockets
@@ -545,21 +493,34 @@ fn allow_tun_input(tun: &str, log: &mut UndoLog) -> Result<()> {
 /// (then resolver settings do not matter for leaks).
 fn guard_dns(cfg: &SysConfig, log: &mut UndoLog) -> Result<bool> {
     let tun = cfg.tun_name.as_str();
-    if has("nft") {
-        let _ = run(&["nft", "delete", "table", "inet", "duotun"]);
-        log.push_cmd(&["nft", "delete", "table", "inet", "duotun"])?;
+    if let Ok(tables) = run(&["nft", "list", "tables"]) {
+        let table = std::iter::once("duotun".to_string())
+            .chain((1..).map(|i| format!("duotun_{i}")))
+            .find(|name| {
+                !tables
+                    .lines()
+                    .any(|row| row.trim() == format!("table inet {name}"))
+            })
+            .unwrap();
+        log.push_cmd(&["nft", "delete", "table", "inet", &table])?;
         let path = "/run/duotun.nft";
-        std::fs::write(path, nft_rules(tun, cfg.dns, cfg.ipv6.is_some(), true))?;
+        std::fs::write(
+            path,
+            nft_rules(&table, tun, cfg.dns, cfg.ipv6.is_some(), true),
+        )?;
         let loaded = run(&["nft", "-f", path]);
         if loaded.is_ok() {
             let _ = std::fs::remove_file(path);
             info!(
-                "strict dns: port 53 redirected into {tun}, blocked elsewhere (nft table inet duotun)"
+                "strict dns: port 53 redirected into {tun}, blocked elsewhere (nft table inet {table})"
             );
             return Ok(true);
         }
         // Old kernel or nft without NAT in inet tables: block only.
-        std::fs::write(path, nft_rules(tun, cfg.dns, cfg.ipv6.is_some(), false))?;
+        std::fs::write(
+            path,
+            nft_rules(&table, tun, cfg.dns, cfg.ipv6.is_some(), false),
+        )?;
         let loaded = run(&["nft", "-f", path]);
         let _ = std::fs::remove_file(path);
         match loaded {
@@ -580,7 +541,7 @@ fn guard_dns(cfg: &SysConfig, log: &mut UndoLog) -> Result<bool> {
 /// The output hook keeps the output device it was entered with, even after
 /// DNAT rerouted the packet into the TUN: redirected queries are let through by
 /// address there, and the final check on the real device is in postrouting.
-fn nft_rules(tun: &str, dns: Ipv4Addr, ipv6: bool, redirect: bool) -> String {
+fn nft_rules(table: &str, tun: &str, dns: Ipv4Addr, ipv6: bool, redirect: bool) -> String {
     let nat = if redirect {
         format!(
             "  chain nat_output {{\n\
@@ -606,7 +567,7 @@ fn nft_rules(tun: &str, dns: Ipv4Addr, ipv6: bool, redirect: bool) -> String {
         "    meta nfproto ipv6 ip6 daddr != { fe80::/10, fc00::/7, ff00::/8 } meta l4proto { tcp, udp } reject\n".into()
     };
     format!(
-        "table inet duotun {{\n\
+        "table inet {table} {{\n\
          {nat}\
          \x20 chain output {{\n\
          \x20   type filter hook output priority 0; policy accept;\n\
@@ -919,12 +880,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn policy_avoids_existing_rules_and_tables() {
+        assert_eq!(policy_slots("[]", "[]").unwrap(), (5190, 53479));
+        let rules = r#"[{"priority":5210,"table":"53479"},{"priority":5190,"table":254}]"#;
+        let (base, table) = policy_slots(rules, r#"[{"table":53480}]"#).unwrap();
+        assert!(base + 20 < 5190);
+        assert_eq!(table, 53481);
+        assert!(policy_slots("invalid", "[]").is_err());
+    }
+
+    #[test]
     fn nft_ruleset_redirects_and_blocks() {
-        let r = nft_rules("duoray0", Ipv4Addr::new(198, 19, 233, 2), true, true);
+        let r = nft_rules(
+            "duotun_1",
+            "duoray0",
+            Ipv4Addr::new(198, 19, 233, 2),
+            true,
+            true,
+        );
+        assert!(r.starts_with("table inet duotun_1 "));
         assert!(r.contains("dnat ip to 198.19.233.2"));
         assert!(r.contains("oifname { \"lo\", \"duoray0\" } accept"));
         assert!(!r.contains("meta nfproto ipv6 ip6 daddr"));
-        let r = nft_rules("duoray0", Ipv4Addr::new(198, 19, 233, 2), false, false);
+        let r = nft_rules(
+            "duotun_1",
+            "duoray0",
+            Ipv4Addr::new(198, 19, 233, 2),
+            false,
+            false,
+        );
         assert!(!r.contains("dnat"));
         assert!(r.contains("meta nfproto ipv6 ip6 daddr"));
     }

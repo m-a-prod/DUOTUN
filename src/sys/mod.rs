@@ -15,7 +15,8 @@ use tracing::{debug, info, warn};
 mod linux;
 #[cfg(target_os = "linux")]
 pub mod linux_ebpf;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod macos;
 #[cfg(windows)]
 mod windows;
@@ -121,7 +122,10 @@ pub fn update_bypass(
     }
     cfg.bypass = new_bypass;
     if !to_remove.is_empty() {
+        #[cfg(windows)]
         imp::remove_bypass(&cfg.tun_name, &to_remove);
+        #[cfg(unix)]
+        imp::remove_bypass(&to_remove, log)?;
     }
     Ok(())
 }
@@ -142,6 +146,12 @@ pub fn recover() {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Undo {
     Cmd(Vec<String>),
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    MacDns {
+        service: String,
+        server: String,
+        previous: Vec<String>,
+    },
     WriteFile {
         path: PathBuf,
         content: String,
@@ -199,6 +209,47 @@ impl UndoLog {
         self.push(Undo::Cmd(cmd))
     }
 
+    /// Never leave a delete in the recovery log for a route we failed to add.
+    #[cfg(unix)]
+    fn add_route(&mut self, add: &[&str], delete: &[&str]) -> Result<()> {
+        let checkpoint = self.steps.len();
+        if let Err(e) = self.push_cmd(delete) {
+            self.steps.truncate(checkpoint);
+            return Err(e);
+        }
+        let result = run_full(add).and_then(|(out, err)| {
+            // BSD route may report a failed write with exit status zero.
+            if add[0] == "/sbin/route" && (!err.trim().is_empty() || out.contains("File exists")) {
+                return Err(RunError::Failed(format!("{out} {err}")));
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            self.steps.truncate(checkpoint);
+            self.persist()?;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// A pre-existing host route has no matching undo entry. On a switch,
+    /// retire the entry too so disconnect cannot delete a later user's route.
+    #[cfg(unix)]
+    fn remove_route(&mut self, prefix: &[&str]) -> Result<()> {
+        let Some(index) = self.steps.iter().position(|step| {
+            matches!(step, Undo::Cmd(cmd) if cmd.get(..prefix.len()).is_some_and(|head| head == prefix))
+        }) else { return Ok(()) };
+        let Undo::Cmd(cmd) = &self.steps[index] else {
+            unreachable!()
+        };
+        let args: Vec<_> = cmd.iter().map(String::as_str).collect();
+        if let Err(RunError::Spawn(e)) = run(&args) {
+            anyhow::bail!("{e}");
+        }
+        self.steps.remove(index);
+        self.persist()
+    }
+
     fn persist(&self) -> Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -212,9 +263,25 @@ impl UndoLog {
     /// Undoes all steps, newest first. Steps that could not even be attempted
     /// (e.g. the process could not be spawned) stay in the log for `cleanup`.
     pub fn revert(&mut self) {
+        self.revert_since(0);
+    }
+
+    fn revert_since(&mut self, checkpoint: usize) {
         let mut retry = vec![];
-        while let Some(step) = self.steps.pop() {
+        while self.steps.len() > checkpoint {
+            let step = self.steps.pop().unwrap();
             match &step {
+                #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+                Undo::MacDns {
+                    service,
+                    server,
+                    previous,
+                } => {
+                    if let Err(e) = macos::restore_dns(service, server, previous) {
+                        warn!("restoring DNS on {service}: {e:#}");
+                        retry.push(step);
+                    }
+                }
                 Undo::Cmd(argv) => {
                     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
                     match run(&args) {
@@ -253,17 +320,18 @@ impl UndoLog {
                 Undo::Symlink { .. } => {}
             }
         }
-        if retry.is_empty() {
+        if !retry.is_empty() {
+            warn!(
+                "{} undo steps failed; run `duotun cleanup` to retry",
+                retry.len()
+            );
+            self.steps.extend(retry.into_iter().rev());
+        }
+        if self.steps.is_empty() {
             let _ = std::fs::remove_file(&self.path);
             info!("system settings restored");
         } else {
-            retry.reverse();
-            self.steps = retry;
             let _ = self.persist();
-            warn!(
-                "{} undo steps failed; run `duotun cleanup` to retry",
-                self.steps.len()
-            );
         }
     }
 }
@@ -620,6 +688,27 @@ mod tests {
 
     fn c(s: &str) -> Cidr {
         Cidr::parse(s).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_successfully_added_routes_can_be_removed() {
+        let path = std::env::temp_dir().join(format!("duotun-{}-undo.json", std::process::id()));
+        let mut log = UndoLog::create(path.clone()).unwrap();
+        log.push_cmd(&["true", "unrelated"]).unwrap();
+        let undo = ["true", "route", "one", "dev", "uplink"];
+        assert!(log.add_route(&["false"], &undo).is_err());
+        assert_eq!(UndoLog::load(&path).unwrap().unwrap().steps.len(), 1);
+        log.add_route(&["true"], &undo).unwrap();
+        log.remove_route(&["true", "route", "other"]).unwrap();
+        assert_eq!(log.steps.len(), 2);
+        log.remove_route(&undo[..3]).unwrap();
+        assert_eq!(UndoLog::load(&path).unwrap().unwrap().steps.len(), 1);
+        log.add_route(&["true"], &undo).unwrap();
+        log.revert_since(1);
+        assert_eq!(UndoLog::load(&path).unwrap().unwrap().steps.len(), 1);
+        log.revert();
+        assert!(!path.exists());
     }
 
     #[test]

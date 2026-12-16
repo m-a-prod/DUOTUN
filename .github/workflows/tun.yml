@@ -1,0 +1,30 @@
+name: Native TUN checks
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: netstack/go.sum
+      - run: cargo test --locked
+      - name: Create, switch and stop each stack without changing system routing
+        shell: bash
+        run: |
+          test_bin=$(cargo test --locked --test tun --no-run --message-format=json |
+            jq -r 'select(.target.name == "tun" and .executable != null) | .executable')
+          test -x "$test_bin"
+          sudo -n "$test_bin" --ignored --nocapture --exact native_tunnel_lifecycle
