@@ -104,13 +104,22 @@ struct DefaultRoute {
     alias: String,
 }
 
+// Never pass localhost or a wildcard to route ADD/DELETE. Removing a bypass
+// for 127.0.0.1 would also delete Windows' own loopback host route.
+fn bypass_hosts(ips: &[IpAddr]) -> impl Iterator<Item = &IpAddr> {
+    ips.iter().filter(|ip| {
+        let addr = ip.to_canonical();
+        !addr.is_loopback() && !addr.is_unspecified()
+    })
+}
+
 fn add_bypass_routes(
     ips: &[IpAddr],
     v4: &DefaultRoute,
     v6: Option<&DefaultRoute>,
     log: &mut UndoLog,
 ) -> Result<()> {
-    for ip in ips {
+    for ip in bypass_hosts(ips) {
         let ip_s = ip.to_string();
         match ip {
             IpAddr::V4(_) => {
@@ -166,7 +175,7 @@ pub fn remove_bypass(tun: &str, ips: &[IpAddr]) {
         .ok()
         .and_then(|idx| default_route(true, idx).ok())
         .map(|r| r.if_index.to_string());
-    for ip in ips {
+    for ip in bypass_hosts(ips) {
         let ip_s = ip.to_string();
         match ip {
             IpAddr::V4(_) => {
@@ -310,7 +319,7 @@ fn allow_inbound_on_tun(log: &mut UndoLog) -> Result<()> {
 /// Not when a proxy server is IPv6-only reachable: block rules win over the
 /// bypass route, and the tunnel itself would break.
 fn block_ipv6_outside_tun(cfg: &SysConfig, log: &mut UndoLog) -> Result<()> {
-    if cfg.bypass.iter().any(IpAddr::is_ipv6) {
+    if bypass_hosts(&cfg.bypass).any(IpAddr::is_ipv6) {
         warn!("no IPv6 on the TUN and an IPv6 proxy server: IPv6 is NOT guarded");
         return Ok(());
     }
@@ -562,4 +571,20 @@ fn collect_routes(v6: bool, tun_index: u32) -> Vec<super::Cidr> {
 
 fn wide(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())])
+}
+
+#[test]
+fn bypass_routes_leave_loopback_and_default_routes_alone() {
+    let ips = [
+        "127.0.0.1",
+        "127.0.0.2",
+        "::1",
+        "::ffff:127.0.0.1",
+        "0.0.0.0",
+        "::",
+        "192.0.2.1",
+        "2001:db8::1",
+    ]
+    .map(|s| s.parse::<IpAddr>().unwrap());
+    assert_eq!(bypass_hosts(&ips).copied().collect::<Vec<_>>(), ips[6..]);
 }

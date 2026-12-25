@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-use crate::direct::{self, Uplink};
+use crate::direct;
 use crate::packet;
 use crate::socks5::{self, Socks5};
 use crate::{Route, Routes};
@@ -97,7 +97,10 @@ impl<S: PacketSink> UdpStack<S> {
             Route::Direct {
                 uplink: Some(uplink),
                 ..
-            } => self.run_direct_session(app, rx, &uplink).await,
+            } => {
+                let socket = direct::bind_udp(app.is_ipv4(), &uplink)?;
+                Self::run_direct_session(&self.sink, app, rx, socket).await
+            }
             Route::Direct {
                 fallback: Some(socks),
                 ..
@@ -122,14 +125,14 @@ impl<S: PacketSink> UdpStack<S> {
     }
 
     async fn run_direct_session(
-        &self,
+        sink: &S,
         app: SocketAddr,
         mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-        uplink: &Uplink,
+        socket: tokio::net::UdpSocket,
     ) -> std::io::Result<()> {
-        let socket = direct::bind_udp(app.is_ipv4(), uplink)?;
         trace!(%app, "udp direct uplink session open");
         let mut buf = vec![0u8; 65536];
+        let mut recv_errors = 0;
         loop {
             tokio::select! {
                 msg = rx.recv() => {
@@ -145,9 +148,22 @@ impl<S: PacketSink> UdpStack<S> {
                 }
                 r = socket.recv_from(&mut buf) => {
                     let (n, mut from) = match r {
-                        Ok(pair) => pair,
+                        Ok(pair) => {
+                            recv_errors = 0;
+                            pair
+                        }
                         Err(e) => {
+                            // A single error may be an ICMP reply for one destination.
+                            // A broken Winsock socket can stay readable forever. Retire
+                            // it on repeated errors so the next packet gets a new one.
+                            recv_errors += 1;
+                            if recv_errors >= 4 {
+                                return Err(e);
+                            }
                             debug!(%app, "direct udp recv failed: {e}");
+                            if recv_errors > 1 {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
                             continue;
                         }
                     };
@@ -156,7 +172,7 @@ impl<S: PacketSink> UdpStack<S> {
                         continue;
                     }
                     if let Some(pkt) = packet::build_udp(from, app, &buf[..n]) {
-                        self.sink.send(pkt).await;
+                        sink.send(pkt).await;
                     }
                 }
                 _ = tokio::time::sleep(IDLE) => return Ok(()),
@@ -204,5 +220,39 @@ impl<S: PacketSink> UdpStack<S> {
 
     pub(crate) fn len(&self) -> usize {
         self.sessions.lock().unwrap().len()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsRawSocket;
+    use tokio::net::UdpSocket;
+    use windows_sys::Win32::Networking::WinSock::{SD_RECEIVE, shutdown};
+
+    struct Sink;
+
+    impl PacketSink for Sink {
+        async fn send(&self, _: Vec<u8>) {}
+    }
+
+    #[tokio::test]
+    async fn direct_udp_releases_a_persistently_failing_socket() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.send_to(b"ready", socket.local_addr().unwrap())
+            .await
+            .unwrap();
+        socket.readable().await.unwrap();
+        // Winsock leaves the socket readable, but every recv_from now fails.
+        // SAFETY: the socket owns this live handle throughout shutdown.
+        assert_eq!(
+            unsafe { shutdown(socket.as_raw_socket() as usize, SD_RECEIVE) },
+            0
+        );
+        let (_tx, rx) = mpsc::channel(1);
+        let session = UdpStack::run_direct_session(&Sink, peer.local_addr().unwrap(), rx, socket);
+        let result = tokio::time::timeout(Duration::from_secs(1), session).await;
+        assert!(matches!(result, Ok(Err(_))), "session result: {result:?}");
     }
 }
