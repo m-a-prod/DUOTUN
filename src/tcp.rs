@@ -189,7 +189,7 @@ pub(crate) async fn relay(
                 tokio::io::copy_bidirectional(&mut stream, &mut remote).await?
             }
             #[cfg(duotun_gvisor)]
-            Client::Gvisor(ticket) => return ticket.attach(remote),
+            Client::Gvisor(ticket) => return ticket.attach(remote).await,
         };
         trace!(src=%flow.src, dst=%flow.dst, up, down, "tcp relay closed");
         Ok::<(), std::io::Error>(())

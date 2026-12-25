@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-24.04]
+        os: [macos-latest, ubuntu-24.04, windows-latest]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -22,9 +22,21 @@ jobs:
           cache-dependency-path: netstack/go.sum
       - run: cargo test --locked
       - name: Create, switch and stop each stack without changing system routing
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           test_bin=$(cargo test --locked --test tun --no-run --message-format=json |
             jq -r 'select(.target.name == "tun" and .executable != null) | .executable')
           test -x "$test_bin"
           sudo -n "$test_bin" --ignored --nocapture --exact native_tunnel_lifecycle
+      - name: Test each stack with Wintun and no system routing changes
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun.zip
+          if ((Get-FileHash wintun.zip).Hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
+            throw 'Unexpected Wintun archive'
+          }
+          Expand-Archive wintun.zip -DestinationPath .
+          Copy-Item wintun/bin/amd64/wintun.dll target/debug/deps/
+          cargo test --locked --test tun -- --ignored --nocapture --exact native_tunnel_lifecycle

@@ -1,8 +1,9 @@
 //! Boundary with the embedded Go netstack. Each Next call returns either
 //! an IP packet for the TUN, a UDP datagram or a pending TCP connection.
-//! No Rust pointer is held by Go after a call returns.
+//! On Windows, asynchronous TCP buffers live until their completion callback.
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::os::fd::IntoRawFd;
 use std::sync::Arc;
 
@@ -13,20 +14,47 @@ use crate::engine::Event;
 use crate::nat::Flow;
 use crate::tcp::Client;
 
+#[cfg(windows)]
+mod windows;
+
+#[cfg_attr(
+    all(windows, target_arch = "x86"),
+    link(
+        name = "duotun_netstack",
+        kind = "raw-dylib",
+        import_name_type = "undecorated"
+    )
+)]
+#[cfg_attr(
+    all(windows, target_arch = "x86_64"),
+    link(name = "duotun_netstack", kind = "raw-dylib")
+)]
 unsafe extern "C" {
     fn DuoNetOpen(mtu: i32, tcp: i32) -> u64;
     fn DuoNetPush(handle: u64, packet: *const u8, len: i32);
     fn DuoNetNext(handle: u64, metadata: *mut u8, packet: *mut u8, stream: *mut u64) -> i32;
     fn DuoNetStop(handle: u64);
     fn DuoNetFree(handle: u64);
+    fn DuoNetClose(stream: u64);
+    #[cfg(unix)]
     fn DuoNetAttach(stream: u64, fd: i32);
+    #[cfg(windows)]
+    fn DuoNetIo(
+        stream: u64,
+        write: i32,
+        data: *mut u8,
+        len: i32,
+        context: *mut std::ffi::c_void,
+        done: unsafe extern "C" fn(*mut std::ffi::c_void, i32),
+    );
 }
 
 /// Each ticket must be consumed exactly once, including on cancellation.
 pub(crate) struct Ticket(u64);
 
+#[cfg(unix)]
 impl Ticket {
-    pub fn attach(mut self, upstream: TcpStream) -> io::Result<()> {
+    pub async fn attach(mut self, upstream: TcpStream) -> io::Result<()> {
         let fd = upstream.into_std()?.into_raw_fd();
         // SAFETY: Go owns both the ticket and the connected descriptor now.
         unsafe { DuoNetAttach(std::mem::take(&mut self.0), fd) };
@@ -38,7 +66,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         if self.0 != 0 {
             // SAFETY: an unconsumed ticket is still owned by this object.
-            unsafe { DuoNetAttach(self.0, -1) };
+            unsafe { DuoNetClose(self.0) };
         }
     }
 }

@@ -1,6 +1,6 @@
 // The Go side terminates TCP on a virtual NIC and decodes UDP. The host
-// keeps ownership of the TUN, routing decisions, SOCKS and DNS. Only
-// integer handles, copied bytes and owned file descriptors cross the ABI.
+// keeps ownership of the TUN, routing decisions, SOCKS and DNS. TCP
+// forwarding uses native descriptors on Unix and async buffers on Windows.
 package main
 
 import "C"
@@ -8,9 +8,6 @@ import "C"
 import (
 	"context"
 	"encoding/binary"
-	"io"
-	"net"
-	"os"
 	"runtime/cgo"
 	"unsafe"
 
@@ -179,57 +176,12 @@ func DuoNetNext(h C.ulonglong, metadata, data unsafe.Pointer, stream *C.ulonglon
 	}
 }
 
-// Take ownership of an already routed TCP connection. A negative fd
-// rejects the stream, including when a Rust relay is cancelled.
-//
-//export DuoNetAttach
-func DuoNetAttach(ticket C.ulonglong, fd C.int) {
+//export DuoNetClose
+func DuoNetClose(ticket C.ulonglong) {
 	h := cgo.Handle(ticket)
 	p := h.Value().(pending)
 	h.Delete()
-	if fd < 0 {
-		p.stream.Close()
-		return
-	}
-	file := os.NewFile(uintptr(fd), "routed-tcp")
-	conn, err := net.FileConn(file)
-	file.Close()
-	if err != nil {
-		p.stream.Close()
-		return
-	}
-	upstream, ok := conn.(*net.TCPConn)
-	if !ok {
-		conn.Close()
-		p.stream.Close()
-		return
-	}
-	go p.relay(upstream)
-}
-
-func (p pending) relay(upstream *net.TCPConn) {
-	closeBoth := func() { upstream.Close(); p.stream.Close() }
-	stop := context.AfterFunc(p.ctx, closeBoth)
-	defer func() {
-		if stop() {
-			closeBoth()
-		}
-	}()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if _, err := io.Copy(upstream, p.stream); err != nil {
-			closeBoth()
-			return
-		}
-		upstream.CloseWrite()
-	}()
-	if _, err := io.Copy(p.stream, upstream); err != nil {
-		closeBoth()
-	} else {
-		p.stream.CloseWrite()
-	}
-	<-done
+	p.stream.Close()
 }
 
 //export DuoNetStop

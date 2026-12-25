@@ -38,8 +38,8 @@ Set `Config::stack` or pass `--stack` when starting the tunnel.
 | Value | TCP | UDP input | Availability |
 |---|---|---|---|
 | `system` (default) | Kernel via local NAT | DUOTUN | All targets |
-| `gvisor` | gVisor netstack | gVisor netstack | macOS and Linux on arm64 and x86_64 |
-| `mixed` | Kernel via local NAT | gVisor netstack | macOS and Linux on arm64 and x86_64 |
+| `gvisor` | gVisor netstack | gVisor netstack | Windows (x64, x86), macOS and Linux (arm64, x86_64) |
+| `mixed` | Kernel via local NAT | gVisor netstack | Windows (x64, x86), macOS and Linux (arm64, x86_64) |
 
 DUOTUN always selects upstream sockets using the original app endpoints.
 UDP replies use the shared full-cone relay and packet builder. DNS interception
@@ -47,10 +47,18 @@ applies to TCP and UDP port 53. Changing the stack requires a new tunnel.
 An upstream switch keeps the running stack. The TUN accepts TCP and UDP
 only, so use HTTP to check connectivity.
 
-Building for macOS or Linux on arm64 or x86_64 requires Go 1.23.1 or later
-with cgo and a C compiler for the target. Cargo embeds the pinned Go
-module in `netstack/` as a static library. No Go installation is needed
-at runtime. See [Go dependency notices](netstack/LICENSES.txt).
+Building with gVisor requires Go 1.23.1 or later with cgo and a C compiler
+for the target. On macOS and Linux, Cargo links the pinned Go module in
+`netstack/` statically. On Windows, use MinGW-w64 GCC for the target
+architecture, even with a Rust MSVC target. For cross builds, the default
+compilers are `x86_64-w64-mingw32-gcc` and `i686-w64-mingw32-gcc`. Set `CC`
+to override the compiler.
+
+When distributing a Windows binary, include `duotun_netstack.dll` from the
+DUOTUN build script's Cargo output directory next to the executable along
+with the matching `wintun.dll`. Cargo sets up the netstack DLL search path
+for `cargo run` and `cargo test`. No Go installation is needed at runtime.
+See [Go dependency notices](netstack/LICENSES.txt).
 
 ## How System works
 
