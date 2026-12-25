@@ -38,5 +38,13 @@ jobs:
             throw 'Unexpected Wintun archive'
           }
           Expand-Archive wintun.zip -DestinationPath .
-          Copy-Item wintun/bin/amd64/wintun.dll target/debug/deps/
+          $artifacts = cargo test --locked --test tun --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $testBin = $artifacts | ConvertFrom-Json |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'tun' -and $_.executable } |
+            Select-Object -ExpandProperty executable -First 1
+          if (!$testBin -or !(Test-Path -LiteralPath $testBin -PathType Leaf)) {
+            throw 'Cargo did not produce the TUN test binary'
+          }
+          Copy-Item wintun/bin/amd64/wintun.dll (Join-Path (Split-Path $testBin) 'wintun.dll')
           cargo test --locked --test tun -- --ignored --nocapture --exact native_tunnel_lifecycle
