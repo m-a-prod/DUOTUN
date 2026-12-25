@@ -88,6 +88,18 @@ pub struct Owner {
     pub argv0: Option<PathBuf>,
 }
 
+// A burst of sockets can otherwise occupy the entire blocking pool with
+// workers waiting for the same Windows IP Helper table. Queue asynchronously,
+// keeping the original observation time so waiters can share a snapshot.
+#[cfg(windows)]
+async fn scan_permit(tcp: bool) -> tokio::sync::SemaphorePermit<'static> {
+    use tokio::sync::Semaphore;
+    static TCP: Semaphore = Semaphore::const_new(1);
+    static UDP: Semaphore = Semaphore::const_new(1);
+    let gate = if tcp { &TCP } else { &UDP };
+    gate.acquire().await.expect("scan gates never close")
+}
+
 #[derive(Default)]
 struct Table {
     sockets: HashMap<SocketAddr, u32>,
@@ -297,10 +309,16 @@ impl AppRouter {
     ) -> Option<(u32, Option<Owner>)> {
         let this = self.clone();
         let observed = Instant::now();
-        tokio::task::spawn_blocking(move || this.finder.lookup_owner_at(tcp, src, observed))
-            .await
-            .ok()
-            .flatten()
+        #[cfg(windows)]
+        let permit = scan_permit(tcp).await;
+        tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            let _permit = permit;
+            this.finder.lookup_owner_at(tcp, src, observed)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 
@@ -459,6 +477,8 @@ impl LoopGuard {
         tcp: bool,
         observed: Instant,
     ) -> bool {
+        #[cfg(windows)]
+        let permit = scan_permit(tcp).await;
         // The DNS queue often contains a whole burst covered by the last
         // scan. Avoid a thread-pool round trip for each of those misses.
         let table = if tcp { &self.tcp } else { &self.udp };
@@ -469,9 +489,13 @@ impl LoopGuard {
             return false;
         }
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.owns_at(tcp, src, observed))
-            .await
-            .unwrap_or(false)
+        tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            let _permit = permit;
+            this.owns_at(tcp, src, observed)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Logs a rate-limited warning when a loopback flow from the proxy is dropped.
@@ -861,7 +885,7 @@ mod imp {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::PathBuf;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, NO_ERROR, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR, WAIT_TIMEOUT};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
     };
@@ -873,10 +897,12 @@ mod imp {
 
     /// Rows: (local port in network order in the low 16 bits, pid) at the
     /// given offsets of each fixed-size row after a u32 count.
-    fn table(tcp: bool, family: u16) -> Vec<u8> {
-        let mut size = 0u32;
-        let mut buf: Vec<u8> = vec![];
+    fn table(tcp: bool, family: u16, buf: &mut Vec<u8>) -> &[u8] {
+        if buf.is_empty() {
+            buf.resize(16 * 1024, 0);
+        }
         for _ in 0..4 {
+            let mut size = buf.len() as u32;
             // SAFETY: the buffer has `size` bytes; the API reports the size needed.
             let r = unsafe {
                 if tcp {
@@ -900,12 +926,14 @@ mod imp {
                 }
             };
             if r == NO_ERROR {
-                return buf;
+                return buf.get(..size as usize).unwrap_or_default();
             }
-            buf = vec![0u8; size as usize + 4096];
-            size = buf.len() as u32;
+            if r != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+            buf.resize(size.saturating_add(4096) as usize, 0);
         }
-        vec![]
+        &[]
     }
 
     pub fn scan(tcp: bool) -> HashMap<SocketAddr, u32> {
@@ -997,9 +1025,17 @@ mod imp {
                 ),
             ]
         };
+        // Reuse a sized buffer to avoid a second IP Helper walk just to
+        // query the size. Never hold this lock during the OS call or keep
+        // one large allocation per thread in the blocking pool.
+        static TCP: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        static UDP: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        let spare = if tcp { &TCP } else { &UDP };
+        let mut buf = std::mem::take(&mut *spare.lock().unwrap());
         for (family, layout) in layouts {
-            super::read_rows(&table(tcp, family), layout, guard, &mut out);
+            super::read_rows(table(tcp, family, &mut buf), layout, guard, &mut out);
         }
+        *spare.lock().unwrap() = buf;
         out
     }
 
@@ -1094,6 +1130,27 @@ mod tests {
             || HashMap::from([(addr(40000), guarded)]),
         );
         assert_eq!(owner, Some(guarded));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn queued_windows_lookups_share_only_snapshots_taken_after_arrival() {
+        let guard = LoopGuard::new(std::process::id());
+        let sockets: Vec<_> = (0..32)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let mut tasks = tokio::task::JoinSet::new();
+        for socket in &sockets {
+            let addr = socket.local_addr().unwrap();
+            let guard = guard.clone();
+            tasks.spawn(async move { guard.owns(addr, false).await });
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert!(result.unwrap());
+        }
+        let later = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(guard.owns(later.local_addr().unwrap(), false).await);
+        assert!(!guard.owns("127.0.0.1:1".parse().unwrap(), false).await);
     }
 
     #[cfg(windows)]
